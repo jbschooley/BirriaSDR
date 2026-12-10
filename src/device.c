@@ -393,6 +393,47 @@ int birriasdr_set_recovery(birriasdr_dev_t *dev, uint32_t limit,
     return 0;
 }
 
+int birriasdr_set_gate(birriasdr_dev_t *dev,
+                       const struct birriasdr_gate_config *config,
+                       birriasdr_burst_cb_t burst_cb,
+                       birriasdr_heartbeat_cb_t heartbeat_cb,
+                       void *context)
+{
+    int result = 0;
+    if (!dev)
+        return BIRRIASDR_ERROR_INVALID;
+    pthread_mutex_lock(&dev->control_mutex);
+    if (atomic_load(&dev->run_state) != BS_IDLE) {
+        result = BIRRIASDR_ERROR_BUSY;
+        goto done;
+    }
+    if (!config || config->mode == 0) {
+        dev->gate_enabled = false;
+        memset(&dev->gate_config, 0, sizeof(dev->gate_config));
+        dev->burst_callback = NULL;
+        dev->heartbeat_callback = NULL;
+        dev->gate_context = NULL;
+        goto done;
+    }
+    if ((config->mode != 1 && config->mode != 2) || !burst_cb ||
+        (config->thresh_q4 != 0 && (config->thresh_q4 < 17 || config->thresh_q4 > 64)) ||
+        config->post_chunks > 24 ||
+        (config->burst_chunks != 0 && (config->burst_chunks < 2 || config->burst_chunks > 30)) ||
+        (config->mode == 2 && config->burst_chunks != 0 && (config->burst_chunks & 1u)) ||
+        config->scan_shift > 2) {
+        result = BIRRIASDR_ERROR_INVALID;
+        goto done;
+    }
+    dev->gate_enabled = true;
+    dev->gate_config = *config;
+    dev->burst_callback = burst_cb;
+    dev->heartbeat_callback = heartbeat_cb;
+    dev->gate_context = context;
+done:
+    pthread_mutex_unlock(&dev->control_mutex);
+    return result;
+}
+
 /* Cancellation and running/idle share one atomic state, so startup cannot erase
  * a concurrent cancellation and idle cancellation cannot poison the next read.
  * The read thread owns STOP/drain; other live controls share its register lock.
@@ -452,6 +493,8 @@ int birriasdr_read_sync(birriasdr_dev_t *dev, int16_t *iq, uint32_t count, uint3
         *n_read = 0;
     if (!dev || !iq || !n_read || !count || count % BS_PACKET_SAMPLES)
         return BIRRIASDR_ERROR_INVALID;
+    if (dev->gate_enabled)
+        return BIRRIASDR_ERROR_STATE;
     result = bs_stream(dev, copy_sync, &buffer, 64, 16384, count / bs_packet_samples(dev));
     *n_read = buffer.received;
     if (!result && buffer.received != count)

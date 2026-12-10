@@ -26,12 +26,33 @@ SOFTWARE.
 .equ RESPONSE_XOR, 0xb1771a5d
 .equ RING, 0x2040000
 .equ HEADERS, 0x2040100
+.equ ENERGY_RING, 0x2040200
+.equ GATE_VARS, 0x2040240
+.equ STAGE_BUF, 0x2041000
 .equ PAYLOAD, 0x2041000
 .equ SLOT_STRIDE, 0x3000
 .equ RING_COUNT, 0x4
 .equ PAYLOAD_BYTES, 0x2000
+
+/* GATE_VARS ($gp = 0x02040240) scratch offsets */
+.equ GV_WIN_ENERGY, 0
+.equ GV_RING_POS,   4
+.equ GV_WARMUP,     8
+.equ GV_POST_LEFT,  12
+.equ GV_SCAN_CHUNK, 16
+.equ GV_LAST_HB,    20
+.equ GV_TRIG_US,    24
+.equ GV_TRIG_W,     28
+.equ GV_TRIG_F,     32
+.equ GV_DRAIN_T0,   36
+.equ GV_CFG_DELTA,  40
+.equ GV_CFG_POST,   44
+.equ GV_CFG_CHUNKS, 48
+.equ GV_CFG_STRIDE, 52
+.equ GV_CFG_COUNT,  56
+.equ GV_CFG_SHIFT,  60
 /*
- * Original continuous I/Q exporter from capture SRAM to serial USB DMA.
+ * Original continuous I/Q exporter + optional on-chip energy burst gate.
  * The only ROM call powers on the PHY. No vendor RAM firmware is downloaded.
  * The immutable boot ROM handles USB enumeration and program download.
  * The host owns RF tuning and gain, then releases GO after queuing USB reads.
@@ -66,6 +87,23 @@ SOFTWARE.
  * Recovery drains DMA, stops ICAP, sends and drains this marker, then restarts
  * ICAP at offset zero. It does not reset USB, the PHY, gain or the synthesizer.
  * Only known source faults are recoverable. DMA errors and timeouts still park.
+ *
+ * Gated mailbox extensions (+112..+160):
+ *   +112 H->M gate_mode (0=continuous legacy, 1=gated raw SRAM, 2=gated 20 MS/s compacted)
+ *   +116 H->M thresh_q4 (threshold num/16, default 21, clamped 17..64)
+ *   +120 H->M post_chunks (default 18, clamped 1..24)
+ *   +124 H->M burst_chunks (default 30, clamped 2..30, even in mode 2)
+ *   +128 H->M rate_packed (0=dense 40/80 MS/s, 1=packed 10/20 MS/s)
+ *   +132 H->M scan_shift (0..2 => 64/32/16 samples per 8 KiB chunk)
+ *   +136 M->H bursts_sent
+ *   +140 M->H chunks_scanned
+ *   +144 M->H noise_floor
+ *   +148 M->H max_scan_us
+ *   +152 M->H last_drain_us
+ *   +156 M->H gate_overruns
+ *   +160 H->M min_floor (default 1024 if 0)
+ * Extended events 0xf7 (burst header) and 0xf8 (heartbeat) carry current $r4 at +36
+ * and nonce at +40 without incrementing packet sequence $r4.
  */
     .section .text.entry,"ax"
     .global _start
@@ -212,6 +250,8 @@ begin_stream:
     swi $r1, [$fp + 104]
     swi $r1, [$fp + 80]
     swi $r1, [$fp + 84]
+    lwi $r1, [$fp + 112]
+    bnez $r1, gate_init
 restart_capture:
     /* Reset only ICAP's capture cursor, after all DMA readers have drained. */
     load32 $r0, 0x80021090
@@ -446,5 +486,637 @@ timing_fault:
 source_overrun:
     movi $r10, 9
     j drain
+
+/* ======================== Energy-Gated Burst Mode ======================== */
+
+gate_init:
+    load32 $gp, GATE_VARS
+    movi $r0, 0
+    swi $r0, [$fp + 136]     /* bursts_sent */
+    swi $r0, [$fp + 140]     /* chunks_scanned */
+    swi $r0, [$fp + 144]     /* noise_floor */
+    swi $r0, [$fp + 148]     /* max_scan_us */
+    swi $r0, [$fp + 152]     /* last_drain_us */
+    swi $r0, [$fp + 156]     /* gate_overruns */
+    lwi $r0, [$fp + 56]
+    swi $r0, [$gp + GV_LAST_HB]
+
+    /* thresh_q4 (+116): default 21, clamp 17..64, delta = thresh_q4 - 16 */
+    lwi $r0, [$fp + 116]
+    bnez $r0, .Lg_t1
+    movi $r0, 21
+.Lg_t1:
+    slti $r1, $r0, 17
+    beqz $r1, .Lg_t2
+    movi $r0, 17
+.Lg_t2:
+    slti $r1, $r0, 65
+    bnez $r1, .Lg_t3
+    movi $r0, 64
+.Lg_t3:
+    addi $r0, $r0, -16
+    swi $r0, [$gp + GV_CFG_DELTA]
+
+    /* post_chunks (+120): default 18, clamp 1..24 */
+    lwi $r0, [$fp + 120]
+    bnez $r0, .Lg_p1
+    movi $r0, 18
+.Lg_p1:
+    slti $r1, $r0, 25
+    bnez $r1, .Lg_p2
+    movi $r0, 24
+.Lg_p2:
+    swi $r0, [$gp + GV_CFG_POST]
+
+    /* burst_chunks (+124): default 30, clamp 2..30, force even in mode 2 */
+    lwi $r0, [$fp + 124]
+    bnez $r0, .Lg_b1
+    movi $r0, 30
+.Lg_b1:
+    slti $r1, $r0, 2
+    beqz $r1, .Lg_b2
+    movi $r0, 2
+.Lg_b2:
+    slti $r1, $r0, 31
+    bnez $r1, .Lg_b3
+    movi $r0, 30
+.Lg_b3:
+    lwi $r1, [$fp + 112]
+    addi $r1, $r1, -2
+    bnez $r1, .Lg_b4
+    bclr $r0, $r0, 0
+.Lg_b4:
+    swi $r0, [$gp + GV_CFG_CHUNKS]
+
+    /* scan_shift (+132): clamp 0..2; count = 64 >> shift; stride = 128 << shift */
+    lwi $r0, [$fp + 132]
+    slti $r1, $r0, 3
+    bnez $r1, .Lg_s1
+    movi $r0, 2
+.Lg_s1:
+    swi $r0, [$gp + GV_CFG_SHIFT]
+    movi $r1, 64
+    srl $r1, $r1, $r0
+    swi $r1, [$gp + GV_CFG_COUNT]
+    movi $r1, 128
+    sll $r1, $r1, $r0
+    swi $r1, [$gp + GV_CFG_STRIDE]
+
+    /* min_floor (+160): default 1024 if 0 */
+    lwi $r0, [$fp + 160]
+    bnez $r0, gate_restart_icap
+    movi $r0, 1024
+    swi $r0, [$fp + 160]
+
+gate_restart_icap:
+    load32 $r0, 0x80021090
+    movi $r1, 0x4f1
+    swi $r1, [$r0]
+    dsb
+    load32 $r1, ENERGY_RING
+    movi $r2, 16
+    movi $r0, 0
+.Lg_clr_er:
+    swi.bi $r0, [$r1], 4
+    addi $r2, $r2, -1
+    bnez $r2, .Lg_clr_er
+    swi $r0, [$fp + 64]      /* produced = 0 */
+    swi $r0, [$fp + 72]      /* last_prod = 0 */
+    swi $r0, [$fp + 92]      /* completed_units = 0 */
+    swi $r0, [$gp + GV_WIN_ENERGY]
+    swi $r0, [$gp + GV_RING_POS]
+    swi $r0, [$gp + GV_POST_LEFT]
+    swi $r0, [$gp + GV_SCAN_CHUNK]
+    /* warmup = max(16, 32 - cfg_post) ensures all ring slots are fresh before freeze */
+    lwi $r1, [$gp + GV_CFG_POST]
+    movi $r2, 32
+    sub $r2, $r2, $r1
+    slti $r3, $r2, 16
+    beqz $r3, .Lg_set_warm
+    movi $r2, 16
+.Lg_set_warm:
+    swi $r2, [$gp + GV_WARMUP]
+    load32 $r0, 0x89020068
+    lwi $r0, [$r0]
+    swi $r0, [$fp + 88]      /* prev_poll_us */
+    load32 $r0, 0x80021090
+    movi $r1, 0x24f3
+    movi $r3, 1
+    swi $r3, [$fp + 108]     /* icap_producing = 1 */
+    swi $r1, [$r0]
+
+gate_poll:
+    lwi $r0, [$fp + 36]      /* STOP */
+    bnez $r0, gate_stopped
+    lwi $r0, [$fp + 32]      /* packet_limit */
+    beqz $r0, .Lg_chk_hb
+    beq $r4, $r0, gate_done
+.Lg_chk_hb:
+    load32 $r0, 0x89020068
+    lwi $r8, [$r0]           /* $r8 = now_us */
+    lwi $r1, [$gp + GV_POST_LEFT]
+    bnez $r1, .Lg_chk_timing
+    lwi $r1, [$gp + GV_LAST_HB]
+    sub $r1, $r8, $r1
+    load32 $r2, 500000
+    slt $r3, $r1, $r2
+    bnez $r3, .Lg_chk_timing
+    swi $r8, [$gp + GV_LAST_HB]
+    j gate_send_heartbeat
+.Lg_chk_timing:
+    lwi $r1, [$fp + 88]
+    swi $r8, [$fp + 88]
+    sub $r1, $r8, $r1
+    slti $r3, $r1, 1200
+    beqz $r3, gate_resync
+    load32 $r0, 0x800210b4
+    lwi $r0, [$r0]
+    zeh33 $r0, $r0
+    lwi $r1, [$fp + 72]
+    swi $r0, [$fp + 72]
+    sub $r1, $r0, $r1
+    zeh33 $r1, $r1
+    lwi $r0, [$fp + 64]
+    add $r0, $r0, $r1
+    swi $r0, [$fp + 64]
+    lwi $r1, [$gp + GV_SCAN_CHUNK]
+    slli $r1, $r1, 11
+    sub $r0, $r0, $r1        /* unread backlog in 4-byte units */
+    movi $r3, 57344
+    slt $r3, $r0, $r3
+    beqz $r3, gate_resync
+    slti $r3, $r0, 2048
+    bnez $r3, gate_poll
+
+gate_scan_chunk:
+    lwi $r0, [$gp + GV_POST_LEFT]
+    beqz $r0, .Lg_do_scan
+    lwi $r1, [$gp + GV_SCAN_CHUNK]
+    addi $r1, $r1, 1
+    swi $r1, [$gp + GV_SCAN_CHUNK]
+    addi $r0, $r0, -1
+    swi $r0, [$gp + GV_POST_LEFT]
+    beqz $r0, gate_emit_burst
+    j gate_poll
+
+.Lg_do_scan:
+    load32 $r0, 0x89020068
+    lwi $r10, [$r0]          /* $r10 = scan_t0 */
+    lwi $r0, [$gp + GV_SCAN_CHUNK]
+    andi $r1, $r0, 31
+    slli $r1, $r1, 13
+    load32 $r2, 0xe0200000
+    add $r1, $r2, $r1        /* SRAM chunk pointer */
+    lwi $r2, [$gp + GV_CFG_COUNT]
+    lwi $r3, [$gp + GV_CFG_STRIDE]
+    movi $r8, 0              /* chunk energy accumulator */
+.Lg_word_loop:
+    lw.bi $r0, [$r1], $r3
+    slli $r9, $r0, 18
+    srai $r9, $r9, 18        /* signed Q (-8192..8191) */
+    slli $r0, $r0, 2
+    srai $r0, $r0, 18        /* signed I (-8192..8191) */
+    mul $r9, $r9, $r9
+    mul $r0, $r0, $r0
+    add $r0, $r0, $r9
+    srli $r0, $r0, 4         /* preserve weak-signal resolution without overflow */
+    add $r8, $r8, $r0
+    addi $r2, $r2, -1
+    bnez $r2, .Lg_word_loop
+    lwi $r0, [$gp + GV_CFG_SHIFT]
+    sll $r8, $r8, $r0
+    srli $r8, $r8, 3         /* total /128 scale, 16-chunk sum <= 0x40000000 */
+
+    /* Update max_scan_us (+148) */
+    load32 $r0, 0x89020068
+    lwi $r0, [$r0]
+    sub $r0, $r0, $r10
+    lwi $r1, [$fp + 148]
+    slt $r2, $r1, $r0
+    beqz $r2, .Lg_cnt_scan
+    swi $r0, [$fp + 148]
+.Lg_cnt_scan:
+    lwi $r0, [$gp + GV_SCAN_CHUNK]
+    addi $r0, $r0, 1
+    swi $r0, [$gp + GV_SCAN_CHUNK]
+    lwi $r0, [$fp + 140]
+    addi $r0, $r0, 1
+    swi $r0, [$fp + 140]
+
+    /* Update 16-chunk ENERGY_RING and win_energy ($r3) */
+    lwi $r0, [$gp + GV_RING_POS]
+    slli $r1, $r0, 2
+    load32 $r2, ENERGY_RING
+    add $r1, $r2, $r1
+    lwi $r2, [$r1]
+    swi $r8, [$r1]
+    lwi $r3, [$gp + GV_WIN_ENERGY]
+    sub $r3, $r3, $r2
+    add $r3, $r3, $r8
+    swi $r3, [$gp + GV_WIN_ENERGY]
+    addi $r0, $r0, 1
+    andi $r0, $r0, 15
+    swi $r0, [$gp + GV_RING_POS]
+
+    /* Warmup countdown */
+    lwi $r0, [$gp + GV_WARMUP]
+    beqz $r0, .Lg_chk_trig
+    addi $r0, $r0, -1
+    swi $r0, [$gp + GV_WARMUP]
+    bnez $r0, gate_poll
+    lwi $r1, [$fp + 144]
+    bnez $r1, gate_poll      /* keep persistent floor across burst restarts */
+    lwi $r2, [$fp + 160]
+    slt $r0, $r3, $r2
+    beqz $r0, .Lg_seed_flr
+    addi $r3, $r2, 0
+.Lg_seed_flr:
+    swi $r3, [$fp + 144]
+    j gate_poll
+
+.Lg_chk_trig:
+    lwi $r0, [$fp + 144]     /* $r0 = noise_floor */
+    srli $r1, $r0, 4
+    lwi $r2, [$gp + GV_CFG_DELTA]
+    mul $r1, $r1, $r2
+    add $r1, $r0, $r1        /* limit = F + ((F >> 4) * delta) */
+    slt $r2, $r1, $r3        /* W > limit (unsigned) */
+    beqz $r2, .Lg_upd_flr
+    load32 $r1, 0x89020068
+    lwi $r1, [$r1]
+    swi $r1, [$gp + GV_TRIG_US]
+    swi $r3, [$gp + GV_TRIG_W]
+    swi $r0, [$gp + GV_TRIG_F]
+    lwi $r1, [$gp + GV_CFG_POST]
+    swi $r1, [$gp + GV_POST_LEFT]
+    j gate_poll
+
+.Lg_upd_flr:
+    slt $r1, $r3, $r0        /* W < F ? */
+    beqz $r1, .Lg_flr_up
+    sub $r1, $r0, $r3
+    srli $r1, $r1, 4
+    bnez $r1, .Lg_flr_sub
+    movi $r1, 1
+.Lg_flr_sub:
+    sub $r0, $r0, $r1
+    lwi $r2, [$fp + 160]
+    slt $r1, $r0, $r2
+    beqz $r1, .Lg_flr_save
+    addi $r0, $r2, 0
+.Lg_flr_save:
+    swi $r0, [$fp + 144]
+    j gate_poll
+.Lg_flr_up:
+    srli $r1, $r0, 3
+    add $r1, $r0, $r1        /* 1.125 * F */
+    slt $r2, $r3, $r1
+    beqz $r2, gate_poll
+    sub $r1, $r3, $r0
+    srli $r1, $r1, 7
+    add $r0, $r0, $r1
+    swi $r0, [$fp + 144]
+    j gate_poll
+
+gate_resync:
+    lwi $r0, [$fp + 156]
+    addi $r0, $r0, 1
+    swi $r0, [$fp + 156]
+    j gate_restart_icap
+
+gate_send_heartbeat:
+    slli $r0, $r5, 6
+    load32 $r8, HEADERS
+    add $r8, $r8, $r0
+    load32 $r0, 0x3800002c
+    swi $r0, [$r8]
+    lwi $r0, [$fp + 136]
+    swi $r0, [$r8 + 4]
+    lwi $r0, [$fp + 140]
+    swi $r0, [$r8 + 8]
+    lwi $r0, [$fp + 144]
+    swi $r0, [$r8 + 12]
+    lwi $r0, [$fp + 148]
+    zeh33 $r0, $r0
+    lwi $r1, [$fp + 156]
+    slli $r1, $r1, 16
+    or $r0, $r0, $r1
+    swi $r0, [$r8 + 16]
+    lwi $r0, [$fp + 152]
+    swi $r0, [$r8 + 20]
+    load32 $r0, 0x38000014
+    swi $r0, [$r8 + 24]
+    movi $r0, 0xed
+    swi $r0, [$r8 + 28]
+    movi $r0, 0xf8
+    swi $r0, [$r8 + 32]
+    swi $r4, [$r8 + 36]
+    lwi $r0, [$fp + 4]
+    swi $r0, [$r8 + 40]
+    movi $r0, 0
+    swi $r0, [$r8 + 44]
+    slli $r0, $r5, 4
+    add $r0, $r7, $r0
+    swi $r8, [$r0]
+    addi $r1, $r8, 44
+    swi $r1, [$r0 + 8]
+    movi $r1, 0
+    swi $r1, [$r0 + 12]
+    load32 $r1, ((44 << 16) | (1 << 14) | 4)
+    swi $r1, [$r0 + 4]
+    dsb
+    addi $r5, $r5, 1
+    andi $r5, $r5, (RING_COUNT - 1)
+    swi $r5, [$r6 + 8]
+    movi $r9, 0
+    load32 $r2, 100000000
+.Lg_hb_wait:
+    lwi $r0, [$fp + 36]
+    bnez $r0, gate_stopped
+    bnez $r9, .Lg_hb_chk_done
+    load32 $r0, 0x89020068
+    lwi $r0, [$r0]
+    lwi $r1, [$fp + 88]
+    swi $r0, [$fp + 88]
+    sub $r1, $r0, $r1
+    slti $r3, $r1, 1200
+    beqz $r3, .Lg_hb_mark_resync
+    load32 $r0, 0x800210b4
+    lwi $r0, [$r0]
+    zeh33 $r0, $r0
+    lwi $r1, [$fp + 72]
+    swi $r0, [$fp + 72]
+    sub $r1, $r0, $r1
+    zeh33 $r1, $r1
+    lwi $r0, [$fp + 64]
+    add $r0, $r0, $r1
+    swi $r0, [$fp + 64]
+    lwi $r1, [$gp + GV_SCAN_CHUNK]
+    slli $r1, $r1, 11
+    sub $r0, $r0, $r1
+    movi $r3, 57344
+    slt $r3, $r0, $r3
+    bnez $r3, .Lg_hb_chk_done
+.Lg_hb_mark_resync:
+    movi $r9, 1
+.Lg_hb_chk_done:
+    lwi $r0, [$r6 + 12]
+    beq $r0, $r5, .Lg_hb_done
+    addi $r2, $r2, -1
+    bnez $r2, .Lg_hb_wait
+    movi $r0, 4
+    j finish
+.Lg_hb_done:
+    lwi $r0, [$r6 - 496]
+    bnez $r0, gate_dma_error
+    bnez $r9, gate_resync
+    j gate_poll
+
+gate_emit_burst:
+    load32 $r0, 0x80021090
+    movi $r1, 0x4f0
+    swi $r1, [$r0]
+    movi $r1, 0
+    swi $r1, [$fp + 108]
+    dsb
+    load32 $r0, 0x89020068
+    lwi $r0, [$r0]
+    swi $r0, [$gp + GV_DRAIN_T0]
+
+    /* Skip active write chunk P = (*0x800210b4 >> 11) & 31 */
+    load32 $r0, 0x800210b4
+    lwi $r0, [$r0]
+    srli $r0, $r0, 11
+    andi $r0, $r0, 31
+    lwi $r1, [$gp + GV_CFG_CHUNKS]
+    sub $r8, $r0, $r1
+    andi $r8, $r8, 31        /* $r8 = start_chunk */
+
+    lwi $r0, [$fp + 136]
+    addi $r0, $r0, 1
+    swi $r0, [$fp + 136]     /* $r0 = bursts_sent */
+
+    lwi $r10, [$gp + GV_CFG_CHUNKS]
+    lwi $r1, [$fp + 112]
+    addi $r1, $r1, -2
+    movi $r3, 0
+    bnez $r1, .Lg_hdr_f7
+    srli $r10, $r10, 1
+    movi $r3, 1
+.Lg_hdr_f7:
+    slli $r3, $r3, 16
+    or $r3, $r3, $r10        /* (flags << 16) | payload_packets */
+
+    slli $r1, $r5, 6
+    load32 $r2, HEADERS
+    add $r2, $r2, $r1
+    load32 $r1, 0x3800002c
+    swi $r1, [$r2]
+    swi $r0, [$r2 + 4]
+    lwi $r1, [$gp + GV_TRIG_US]
+    swi $r1, [$r2 + 8]
+    lwi $r1, [$gp + GV_TRIG_W]
+    swi $r1, [$r2 + 12]
+    lwi $r1, [$gp + GV_TRIG_F]
+    swi $r1, [$r2 + 16]
+    swi $r3, [$r2 + 20]
+    load32 $r1, 0x38000014
+    swi $r1, [$r2 + 24]
+    movi $r1, 0xed
+    swi $r1, [$r2 + 28]
+    movi $r1, 0xf7
+    swi $r1, [$r2 + 32]
+    swi $r4, [$r2 + 36]
+    lwi $r1, [$fp + 4]
+    swi $r1, [$r2 + 40]
+    movi $r1, 0
+    swi $r1, [$r2 + 44]
+
+    slli $r0, $r5, 4
+    add $r0, $r7, $r0
+    swi $r2, [$r0]
+    addi $r1, $r2, 44
+    swi $r1, [$r0 + 8]
+    movi $r1, 0
+    swi $r1, [$r0 + 12]
+    load32 $r1, ((44 << 16) | (1 << 14) | 4)
+    swi $r1, [$r0 + 4]
+    dsb
+    addi $r5, $r5, 1
+    andi $r5, $r5, (RING_COUNT - 1)
+    swi $r5, [$r6 + 8]
+    jal gate_dma_wait
+
+    movi $r9, 0
+.Lg_pkt_loop:
+    lwi $r0, [$fp + 36]
+    bnez $r0, gate_stopped
+    lwi $r0, [$fp + 32]
+    beqz $r0, .Lg_pkt_prep
+    beq $r4, $r0, gate_done
+.Lg_pkt_prep:
+    lwi $r0, [$fp + 112]
+    addi $r0, $r0, -2
+    beqz $r0, .Lg_mode2_pack
+
+    add $r0, $r8, $r9
+    andi $r0, $r0, 31
+    slli $r0, $r0, 13
+    load32 $r1, 0xe0200000
+    add $r0, $r1, $r0
+    j .Lg_send_f5
+
+.Lg_mode2_pack:
+    load32 $r3, STAGE_BUF
+    slli $r0, $r9, 1
+    add $r0, $r8, $r0
+    andi $r0, $r0, 31
+    slli $r0, $r0, 13
+    load32 $r1, 0xe0200000
+    add $r1, $r1, $r0
+    movi $r2, 512
+.Lg_m2_c0:
+    lwi $r0, [$r1]
+    swi.bi $r0, [$r3], 4
+    lwi $r0, [$r1 + 4]
+    swi.bi $r0, [$r3], 4
+    addi $r1, $r1, 16
+    addi $r2, $r2, -1
+    bnez $r2, .Lg_m2_c0
+
+    slli $r0, $r9, 1
+    add $r0, $r8, $r0
+    addi $r0, $r0, 1
+    andi $r0, $r0, 31
+    slli $r0, $r0, 13
+    load32 $r1, 0xe0200000
+    add $r1, $r1, $r0
+    movi $r2, 512
+.Lg_m2_c1:
+    lwi $r0, [$r1]
+    swi.bi $r0, [$r3], 4
+    lwi $r0, [$r1 + 4]
+    swi.bi $r0, [$r3], 4
+    addi $r1, $r1, 16
+    addi $r2, $r2, -1
+    bnez $r2, .Lg_m2_c1
+    dsb
+    load32 $r0, STAGE_BUF
+
+.Lg_send_f5:
+    slli $r1, $r5, 6
+    load32 $r2, HEADERS
+    add $r2, $r2, $r1
+    load32 $r1, (0x3800002c + PAYLOAD_BYTES)
+    swi $r1, [$r2]
+    movi $r1, 0
+    swi $r1, [$r2 + 4]
+    swi $r1, [$r2 + 8]
+    swi $r1, [$r2 + 12]
+    swi $r1, [$r2 + 16]
+    swi $r1, [$r2 + 20]
+    load32 $r1, (0x38000014 + PAYLOAD_BYTES)
+    swi $r1, [$r2 + 24]
+    movi $r1, 0xed
+    swi $r1, [$r2 + 28]
+    movi $r1, 0xf5
+    swi $r1, [$r2 + 32]
+    swi $r4, [$r2 + 36]
+    lwi $r1, [$fp + 4]
+    swi $r1, [$r2 + 40]
+    movi $r1, 0
+    swi $r1, [$r2 + 44]
+
+    slli $r1, $r5, 4
+    add $r1, $r7, $r1
+    swi $r2, [$r1]
+    swi $r0, [$r1 + 8]
+    movi $r3, 0
+    swi $r3, [$r1 + 12]
+    load32 $r3, ((48 << 16) | (1 << 14) | PAYLOAD_BYTES)
+    swi $r3, [$r1 + 4]
+    addi $r4, $r4, 1
+    swi $r4, [$fp + 40]
+    dsb
+    addi $r5, $r5, 1
+    andi $r5, $r5, (RING_COUNT - 1)
+    swi $r5, [$r6 + 8]
+    jal gate_dma_wait
+    swi $r4, [$fp + 44]
+
+    addi $r9, $r9, 1
+    slt $r0, $r9, $r10
+    bnez $r0, .Lg_pkt_loop
+
+    load32 $r0, 0x89020068
+    lwi $r0, [$r0]
+    lwi $r1, [$gp + GV_DRAIN_T0]
+    sub $r1, $r0, $r1
+    swi $r1, [$fp + 152]
+    swi $r0, [$gp + GV_LAST_HB]
+    lwi $r0, [$fp + 32]
+    beqz $r0, gate_restart_icap
+    beq $r4, $r0, gate_done
+    j gate_restart_icap
+
+gate_dma_wait:
+    load32 $r2, 100000000
+.Lg_wait_loop:
+    lwi $r0, [$r6 + 12]
+    beq $r0, $r5, .Lg_wait_ok
+    lwi $r0, [$fp + 36]
+    bnez $r0, gate_stopped_wait
+    addi $r2, $r2, -1
+    bnez $r2, .Lg_wait_loop
+    movi $r0, 4
+    j finish
+.Lg_wait_ok:
+    lwi $r0, [$r6 - 496]
+    bnez $r0, gate_dma_error
+    jr $lp
+
+gate_dma_error:
+    swi $r4, [$fp + 44]
+    movi $r0, 3
+    j finish
+
+gate_stopped_wait:
+    load32 $r2, 100000000
+.Lg_sw_loop:
+    lwi $r0, [$r6 + 12]
+    beq $r0, $r5, .Lg_sw_ok
+    addi $r2, $r2, -1
+    bnez $r2, .Lg_sw_loop
+    movi $r0, 4
+    j finish
+.Lg_sw_ok:
+    swi $r4, [$fp + 44]
+    movi $r0, 3
+    j finish
+
+gate_done:
+    movi $r10, 2
+    j gate_halt
+gate_stopped:
+    movi $r10, 3
+gate_halt:
+    load32 $r0, 0x80021090
+    movi $r1, 0x4f0
+    swi $r1, [$r0]
+    movi $r1, 0
+    swi $r1, [$fp + 108]
+    dsb
+    load32 $r2, 100000000
+.Lg_halt_loop:
+    lwi $r0, [$r6 + 12]
+    beq $r0, $r5, .Lg_halt_ok
+    addi $r2, $r2, -1
+    bnez $r2, .Lg_halt_loop
+    movi $r0, 4
+    j finish
+.Lg_halt_ok:
+    swi $r4, [$fp + 44]
+    addi $r0, $r10, 0
+    j finish
     .size _start, .-_start
 

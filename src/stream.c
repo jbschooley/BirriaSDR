@@ -17,6 +17,11 @@ struct delivery {
     birriasdr_read_async_cb_t callback;
     void *context;
     int16_t *iq;
+    int16_t *burst_iq;
+    struct birriasdr_burst_meta active_burst_meta;
+    uint16_t active_burst_packets;
+    uint16_t active_burst_received;
+    uint32_t active_burst_samples;
     uint32_t capacity, used;
     uint32_t restarts;
     uint64_t delivered, segment_start;
@@ -53,6 +58,26 @@ static int decode_payload(struct delivery *delivery, const uint8_t *raw)
     return 0;
 }
 
+static int receive_burst(void *context, const struct birriasdr_burst_meta *meta, uint16_t packets)
+{
+    struct delivery *delivery = context;
+    if (delivery->active_burst_packets)
+        return BIRRIASDR_ERROR_PROTOCOL;
+    delivery->active_burst_meta = *meta;
+    delivery->active_burst_packets = packets;
+    delivery->active_burst_received = 0;
+    delivery->active_burst_samples = 0;
+    return 0;
+}
+
+static int receive_heartbeat(void *context, const struct birriasdr_heartbeat *hb)
+{
+    struct delivery *delivery = context;
+    if (delivery->dev->heartbeat_callback)
+        delivery->dev->heartbeat_callback(hb, delivery->dev->gate_context);
+    return 0;
+}
+
 /* With local recovery enabled, the next data header confirms that the prior
  * DMA packet survived the source checks. A gap marker instead invalidates it.
  * Keep its raw bytes until then, so even overwritten sample bits cannot leak
@@ -61,6 +86,34 @@ static int decode_payload(struct delivery *delivery, const uint8_t *raw)
 static int receive_payload(void *context, const uint8_t *raw)
 {
     struct delivery *delivery = context;
+    if (delivery->dev->gate_enabled) {
+        uint32_t n;
+        if (!delivery->active_burst_packets ||
+            delivery->active_burst_received >= delivery->active_burst_packets)
+            return BIRRIASDR_ERROR_PROTOCOL;
+        if ((delivery->active_burst_meta.flags & 1u) ||
+            bs_packet_samples(delivery->dev) == BS_PACKET_SAMPLES) {
+            n = BS_PACKET_SAMPLES;
+            BS_TRY(bs_decode_iq(raw, delivery->burst_iq + 2u * delivery->active_burst_samples, n));
+        } else {
+            n = bs_packet_samples(delivery->dev);
+            BS_TRY(bs_decode_iq_halved(raw, delivery->burst_iq + 2u * delivery->active_burst_samples,
+                                       BS_PACKET_SAMPLES));
+        }
+        delivery->active_burst_samples += n;
+        ++delivery->active_burst_received;
+        if (delivery->active_burst_received == delivery->active_burst_packets) {
+            delivery->active_burst_meta.samples = delivery->active_burst_samples;
+            delivery->dev->burst_callback(delivery->burst_iq, &delivery->active_burst_meta,
+                                          delivery->dev->gate_context);
+            delivery->delivered += delivery->active_burst_samples;
+            delivery->dev->stats.samples = delivery->delivered - delivery->segment_start;
+            delivery->active_burst_packets = 0;
+            delivery->active_burst_received = 0;
+            delivery->active_burst_samples = 0;
+        }
+        return 0;
+    }
     if (!delivery->holdback)
         return decode_payload(delivery, raw);
     if (delivery->held_valid)
@@ -271,8 +324,11 @@ static int capture_once(struct delivery *delivery, uint8_t *bytes, uint32_t dept
     *can_retry = false;
     memset(&dev->stats, 0, sizeof(dev->stats));
     delivery->segment_start = delivery->delivered;
-    delivery->holdback = !packets && dev->recovery_limit && dev->recovery_callback;
+    delivery->holdback = !packets && !dev->gate_enabled && dev->recovery_limit && dev->recovery_callback;
     delivery->held_valid = false;
+    delivery->active_burst_packets = 0;
+    delivery->active_burst_received = 0;
+    delivery->active_burst_samples = 0;
     pthread_mutex_lock(&dev->control_mutex);
     dev->control_ready = false;
     dev->control_error = 0;
@@ -293,6 +349,8 @@ static int capture_once(struct delivery *delivery, uint8_t *bytes, uint32_t dept
     framer.nonce = dev->nonce;
     framer.payload = receive_payload;
     framer.gap = delivery->holdback ? receive_gap : NULL;
+    framer.burst = dev->gate_enabled ? receive_burst : NULL;
+    framer.heartbeat = dev->gate_enabled ? receive_heartbeat : NULL;
     framer.context = delivery;
     dev->stats.stage = BIRRIASDR_STAGE_STREAM;
     result = receive_loop(dev, reader, &framer, packets, bytes);
@@ -383,8 +441,12 @@ int bs_stream(birriasdr_dev_t *dev, birriasdr_read_async_cb_t callback,
     uint32_t faults = 0;
     unsigned idle = BS_IDLE;
     int result = BIRRIASDR_ERROR_NO_MEMORY;
-    if (!dev || !callback)
+    if (!dev || (dev->gate_enabled ? !dev->burst_callback : !callback))
         return BIRRIASDR_ERROR_INVALID;
+    if (dev->gate_enabled && dev->gate_config.mode == 2 && dev->rate > 20000000)
+        return BIRRIASDR_ERROR_INVALID;
+    if (!dev->gate_enabled && dev->usb_highspeed_only)
+        return BIRRIASDR_ERROR_UNSUPPORTED;
     if (!depth) depth = BS_DEFAULT_DEPTH;
     if (!buffer_samples) buffer_samples = 16384;
     if (depth < 4 || depth > 256 || buffer_samples > 262144 || buffer_samples % BS_PACKET_SAMPLES)
@@ -401,8 +463,10 @@ int bs_stream(birriasdr_dev_t *dev, birriasdr_read_async_cb_t callback,
     delivery = (struct delivery){.dev = dev, .callback = callback, .context = context,
                                 .capacity = buffer_samples};
     delivery.iq = calloc((size_t)buffer_samples * 2, sizeof(*delivery.iq));
+    if (dev->gate_enabled)
+        delivery.burst_iq = calloc(32u * BS_PACKET_SAMPLES * 2u, sizeof(*delivery.burst_iq));
     bytes = malloc(BS_USB_BYTES);
-    if (delivery.iq && bytes) {
+    if (delivery.iq && bytes && (!dev->gate_enabled || delivery.burst_iq)) {
         for (;;) {
             bool can_retry;
             result = capture_once(&delivery, bytes, depth, packets, &can_retry);
@@ -429,6 +493,7 @@ int bs_stream(birriasdr_dev_t *dev, birriasdr_read_async_cb_t callback,
     dev->stats.packets = total_packets;
     dev->stats.usb_bytes = total_bytes;
     free(bytes);
+    free(delivery.burst_iq);
     free(delivery.iq);
     pthread_mutex_lock(&dev->control_mutex);
     dev->stream_continuous = false;

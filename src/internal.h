@@ -86,6 +86,11 @@ struct birriasdr_dev {
     birriasdr_recovery_cb_t recovery_callback;
     void *recovery_context;
     uint32_t recovery_limit;
+    bool gate_enabled;
+    struct birriasdr_gate_config gate_config;
+    birriasdr_burst_cb_t burst_callback;
+    birriasdr_heartbeat_cb_t heartbeat_callback;
+    void *gate_context;
     atomic_uint_fast64_t frequency;
     uint32_t rate;
     bool manual;
@@ -95,6 +100,7 @@ struct birriasdr_dev {
     bool touched;
     bool needs_usb_reset;
     bool usb_lost;
+    bool usb_highspeed_only;
     struct {
         uint32_t gain_baseline[4];
         bool gain_saved;
@@ -110,6 +116,9 @@ struct birriasdr_dev {
 
 typedef int (*bs_payload_fn)(void *context, const uint8_t *payload);
 typedef int (*bs_gap_fn)(void *context, uint32_t state, uint64_t packets);
+typedef int (*bs_burst_fn)(void *context, const struct birriasdr_burst_meta *meta,
+                           uint16_t packets);
+typedef int (*bs_heartbeat_fn)(void *context, const struct birriasdr_heartbeat *hb);
 struct bs_framer {
     uint8_t pending[BS_FRAME_BYTES];
     size_t used;
@@ -119,6 +128,8 @@ struct bs_framer {
     unsigned acknowledgements;
     bs_payload_fn payload;
     bs_gap_fn gap;
+    bs_burst_fn burst;
+    bs_heartbeat_fn heartbeat;
     void *context;
 };
 

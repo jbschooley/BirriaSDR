@@ -69,15 +69,56 @@ static int consume_frame(struct bs_framer *framer, size_t length)
         bs_get_le32(frame + 40) != framer->nonce)
         return BIRRIASDR_ERROR_PROTOCOL;
     if (length == 48) {
-        uint32_t state = bs_get_le32(frame + 8);
-        if (!framer->gap || frame[32] != 0xf6 ||
-            bs_get_le32(frame + 24) != 0x38000014u ||
-            (state != 8 && state != 9) ||
-            bs_get_le32(frame + 12) != (uint32_t)(framer->gaps + 1u))
+        uint8_t ext = frame[32];
+        if (bs_get_le32(frame + 24) != 0x38000014u)
             return BIRRIASDR_ERROR_PROTOCOL;
-        BS_TRY(framer->gap(framer->context, state, framer->packets));
-        ++framer->gaps;
-        return 0;
+        if (ext == 0xf6) {
+            uint32_t state = bs_get_le32(frame + 8);
+            if (!framer->gap || (state != 8 && state != 9) ||
+                bs_get_le32(frame + 12) != (uint32_t)(framer->gaps + 1u))
+                return BIRRIASDR_ERROR_PROTOCOL;
+            BS_TRY(framer->gap(framer->context, state, framer->packets));
+            ++framer->gaps;
+            return 0;
+        }
+        if (ext == 0xf7) {
+            uint32_t fp;
+            uint16_t flags, packets;
+            struct birriasdr_burst_meta meta;
+            if (!framer->burst)
+                return BIRRIASDR_ERROR_PROTOCOL;
+            fp = bs_get_le32(frame + 20);
+            flags = (uint16_t)(fp >> 16);
+            packets = (uint16_t)(fp & 0xffffu);
+            if (packets < 1u || packets > 32u)
+                return BIRRIASDR_ERROR_PROTOCOL;
+            meta = (struct birriasdr_burst_meta){
+                .burst_id = bs_get_le32(frame + 4),
+                .trigger_us = bs_get_le32(frame + 8),
+                .win_energy = bs_get_le32(frame + 12),
+                .noise_floor = bs_get_le32(frame + 16),
+                .samples = 0,
+                .flags = flags,
+            };
+            return framer->burst(framer->context, &meta, packets);
+        }
+        if (ext == 0xf8) {
+            uint32_t w16;
+            struct birriasdr_heartbeat hb;
+            if (!framer->heartbeat)
+                return BIRRIASDR_ERROR_PROTOCOL;
+            w16 = bs_get_le32(frame + 16);
+            hb = (struct birriasdr_heartbeat){
+                .bursts_sent = bs_get_le32(frame + 4),
+                .chunks_scanned = bs_get_le32(frame + 8),
+                .noise_floor = bs_get_le32(frame + 12),
+                .max_scan_us = (uint16_t)(w16 & 0xffffu),
+                .gate_overruns = (uint16_t)(w16 >> 16),
+                .last_drain_us = bs_get_le32(frame + 20),
+            };
+            return framer->heartbeat(framer->context, &hb);
+        }
+        return BIRRIASDR_ERROR_PROTOCOL;
     }
     if (frame[32] != 0xf5 ||
         bs_get_le32(frame + 24) != 0x38000014u + BS_PAYLOAD_BYTES)

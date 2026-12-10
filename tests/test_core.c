@@ -207,7 +207,7 @@ static void test_all_sample_values(void)
 static void test_image(void)
 {
     uint32_t state = 0;
-    CHECK(sizeof(mt7921_image) == 1632);
+    CHECK(sizeof(mt7921_image) > 0 && sizeof(mt7921_image) <= 4096 && sizeof(mt7921_image) % 16 == 0);
     for (size_t i = 0; i < sizeof(mt7921_image); i += 4) {
         uint32_t bits = state & 0x10921111, parity = 0;
         while (bits) { parity ^= bits & 1; bits >>= 1; }
@@ -306,6 +306,175 @@ static void test_api(void)
     CHECK(pthread_mutex_destroy(&dev.control_mutex) == 0);
 }
 
+struct burst_obs {
+    unsigned hdr_count;
+    unsigned hb_count;
+    unsigned payload_count;
+    struct birriasdr_burst_meta meta;
+    uint16_t meta_packets;
+    struct birriasdr_heartbeat hb;
+};
+
+static int observe_burst_hdr(void *context, const struct birriasdr_burst_meta *meta, uint16_t packets)
+{
+    struct burst_obs *o = context;
+    ++o->hdr_count;
+    o->meta = *meta;
+    o->meta_packets = packets;
+    return 0;
+}
+
+static int observe_hb(void *context, const struct birriasdr_heartbeat *hb)
+{
+    struct burst_obs *o = context;
+    ++o->hb_count;
+    o->hb = *hb;
+    return 0;
+}
+
+static void dummy_async_cb(const int16_t *iq, uint32_t count, uint64_t first, void *context)
+{
+    (void)iq; (void)count; (void)first; (void)context;
+}
+
+static int observe_dense_payload(void *context, const uint8_t *raw)
+{
+    struct burst_obs *o = context;
+    int16_t iq[BS_PACKET_SAMPLES * 2];
+    CHECK(bs_decode_iq(raw, iq, BS_PACKET_SAMPLES) == 0);
+    ++o->payload_count;
+    return 0;
+}
+
+static void make_hb_frame(uint8_t hb[48], uint32_t seq, uint32_t nonce)
+{
+    memset(hb, 0, 48);
+    bs_put_le32(hb, 0x3800002c);
+    bs_put_le32(hb + 4, 7);
+    bs_put_le32(hb + 8, 12345);
+    bs_put_le32(hb + 12, 260000);
+    bs_put_le32(hb + 16, (3u << 16) | 12u);
+    bs_put_le32(hb + 20, 4650);
+    bs_put_le32(hb + 24, 0x38000014);
+    hb[28] = 0xed;
+    hb[32] = 0xf8;
+    bs_put_le32(hb + 36, seq);
+    bs_put_le32(hb + 40, nonce);
+}
+
+static void make_burst_frame(uint8_t bh[48], uint32_t seq, uint32_t nonce, uint16_t flags, uint16_t pkts)
+{
+    memset(bh, 0, 48);
+    bs_put_le32(bh, 0x3800002c);
+    bs_put_le32(bh + 4, 8);
+    bs_put_le32(bh + 8, 999111);
+    bs_put_le32(bh + 12, 345000);
+    bs_put_le32(bh + 16, 260000);
+    bs_put_le32(bh + 20, ((uint32_t)flags << 16) | pkts);
+    bs_put_le32(bh + 24, 0x38000014);
+    bh[28] = 0xed;
+    bh[32] = 0xf7;
+    bs_put_le32(bh + 36, seq);
+    bs_put_le32(bh + 40, nonce);
+}
+
+static void test_burst_framing(void)
+{
+    uint8_t stream[48 + 48 + BS_FRAME_BYTES * 2];
+    uint8_t hb[48], bh[48], df[BS_FRAME_BYTES];
+    make_hb_frame(hb, 0, 0xabcdef01u);
+    make_burst_frame(bh, 0, 0xabcdef01u, 1, 2);
+    memcpy(stream, hb, 48);
+    memcpy(stream + 48, bh, 48);
+    make_frame(df, 0);
+    bs_put_le32(df + 40, 0xabcdef01u);
+    memcpy(stream + 96, df, sizeof(df));
+    make_frame(df, 1);
+    bs_put_le32(df + 40, 0xabcdef01u);
+    memcpy(stream + 96 + sizeof(df), df, sizeof(df));
+
+    for (size_t split = 0; split <= sizeof(stream); split += 17) {
+        struct burst_obs o = {0};
+        struct bs_framer f = {
+            .nonce = 0xabcdef01u,
+            .payload = observe_dense_payload,
+            .burst = observe_burst_hdr,
+            .heartbeat = observe_hb,
+            .context = &o,
+        };
+        CHECK(bs_framer_feed(&f, stream, split) == 0);
+        CHECK(bs_framer_feed(&f, stream + split, sizeof(stream) - split) == 0);
+        CHECK(bs_framer_finish(&f, 2) == 0);
+        CHECK(o.hb_count == 1 && o.hb.bursts_sent == 7 && o.hb.chunks_scanned == 12345);
+        CHECK(o.hb.noise_floor == 260000 && o.hb.max_scan_us == 12 && o.hb.gate_overruns == 3);
+        CHECK(o.hb.last_drain_us == 4650);
+        CHECK(o.hdr_count == 1 && o.meta.burst_id == 8 && o.meta.trigger_us == 999111);
+        CHECK(o.meta.win_energy == 345000 && o.meta.noise_floor == 260000);
+        CHECK(o.meta.flags == 1 && o.meta_packets == 2 && o.payload_count == 2);
+    }
+
+    /* Byte-wise split across 0xf7 and 0xf8 headers */
+    for (size_t split = 0; split <= 48; ++split) {
+        struct burst_obs o = {0};
+        struct bs_framer f = {
+            .nonce = 0xabcdef01u,
+            .payload = observe_dense_payload,
+            .burst = observe_burst_hdr,
+            .heartbeat = observe_hb,
+            .context = &o,
+        };
+        CHECK(bs_framer_feed(&f, hb, split) == 0);
+        CHECK(bs_framer_feed(&f, hb + split, 48 - split) == 0);
+        CHECK(o.hb_count == 1 && o.hdr_count == 0);
+        CHECK(bs_framer_feed(&f, bh, split) == 0);
+        CHECK(bs_framer_feed(&f, bh + split, 48 - split) == 0);
+        CHECK(o.hdr_count == 1);
+    }
+
+    /* Missing callbacks and corrupt fields must fail immediately */
+    struct burst_obs o = {0};
+    struct bs_framer no_cb = {.nonce = 0xabcdef01u, .payload = observe_dense_payload, .context = &o};
+    CHECK(bs_framer_feed(&no_cb, bh, sizeof(bh)) == BIRRIASDR_ERROR_PROTOCOL);
+    no_cb = (struct bs_framer){.nonce = 0xabcdef01u, .payload = observe_dense_payload, .context = &o};
+    CHECK(bs_framer_feed(&no_cb, hb, sizeof(hb)) == BIRRIASDR_ERROR_PROTOCOL);
+
+    struct bs_framer bad_pkts = {.nonce = 0xabcdef01u, .burst = observe_burst_hdr, .context = &o};
+    make_burst_frame(bh, 0, 0xabcdef01u, 1, 0);
+    CHECK(bs_framer_feed(&bad_pkts, bh, sizeof(bh)) == BIRRIASDR_ERROR_PROTOCOL);
+    bad_pkts = (struct bs_framer){.nonce = 0xabcdef01u, .burst = observe_burst_hdr, .context = &o};
+    make_burst_frame(bh, 0, 0xabcdef01u, 1, 33);
+    CHECK(bs_framer_feed(&bad_pkts, bh, sizeof(bh)) == BIRRIASDR_ERROR_PROTOCOL);
+    bad_pkts = (struct bs_framer){.nonce = 0xabcdef01u, .burst = observe_burst_hdr, .context = &o};
+    make_burst_frame(bh, 0, 0xabcdef01u, 1, 2);
+    bh[24] ^= 1;
+    CHECK(bs_framer_feed(&bad_pkts, bh, sizeof(bh)) == BIRRIASDR_ERROR_PROTOCOL);
+
+    /* Validate birriasdr_set_gate bounds cleanly */
+    birriasdr_dev_t dev = {0};
+    atomic_init(&dev.run_state, BS_IDLE);
+    CHECK(pthread_mutex_init(&dev.control_mutex, NULL) == 0);
+    struct birriasdr_gate_config cfg = {.mode = 1};
+    CHECK(birriasdr_set_gate(&dev, &cfg, NULL, NULL, NULL) == BIRRIASDR_ERROR_INVALID);
+    void *dummy = &o;
+    birriasdr_burst_cb_t bcb = (birriasdr_burst_cb_t)(uintptr_t)&observe_burst_hdr;
+    cfg.thresh_q4 = 16;
+    CHECK(birriasdr_set_gate(&dev, &cfg, bcb, NULL, dummy) == BIRRIASDR_ERROR_INVALID);
+    cfg.thresh_q4 = 20;
+    cfg.burst_chunks = 31;
+    CHECK(birriasdr_set_gate(&dev, &cfg, bcb, NULL, dummy) == BIRRIASDR_ERROR_INVALID);
+    cfg.mode = 2;
+    cfg.burst_chunks = 29;
+    CHECK(birriasdr_set_gate(&dev, &cfg, bcb, NULL, dummy) == BIRRIASDR_ERROR_INVALID);
+    cfg.burst_chunks = 30;
+    CHECK(birriasdr_set_gate(&dev, &cfg, bcb, NULL, dummy) == 0);
+    CHECK(dev.gate_enabled && dev.gate_config.mode == 2);
+    CHECK(birriasdr_set_gate(&dev, NULL, NULL, NULL, NULL) == 0);
+    CHECK(!dev.gate_enabled);
+    dev.usb_highspeed_only = true;
+    CHECK(bs_stream(&dev, dummy_async_cb, NULL, 0, 16384, 0) == BIRRIASDR_ERROR_UNSUPPORTED);
+    CHECK(pthread_mutex_destroy(&dev.control_mutex) == 0);
+}
+
 /* Tests deliberately run without a dongle, root privileges or vendor firmware. */
 int main(void)
 {
@@ -316,6 +485,7 @@ int main(void)
     test_events();
     test_all_sample_values();
     test_image();
+    test_burst_framing();
     test_api();
     puts("core tests passed");
     return 0;

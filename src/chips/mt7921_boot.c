@@ -214,12 +214,28 @@ static int initialize_mailbox(birriasdr_dev_t *dev, uint32_t packets)
             return BIRRIASDR_ERROR_STATE;
     }
     /* Source recovery is opt-in and never joins gaps in a finite capture. */
-    uint32_t recover = !packets && dev->recovery_limit && dev->recovery_callback;
+    uint32_t recover = !packets && !dev->gate_enabled && dev->recovery_limit && dev->recovery_callback;
     uint32_t actual;
     BS_TRY(bs_write32(dev, BS_MMIO, MT_MAILBOX + 96, recover));
     BS_TRY(bs_read32(dev, BS_MMIO, MT_MAILBOX + 96, &actual));
     if (actual != recover)
         return BIRRIASDR_ERROR_STATE;
+    const uint32_t gate_words[13] = {
+        dev->gate_enabled ? dev->gate_config.mode : 0u,
+        dev->gate_enabled ? dev->gate_config.thresh_q4 : 0u,
+        dev->gate_enabled ? dev->gate_config.post_chunks : 0u,
+        dev->gate_enabled ? dev->gate_config.burst_chunks : 0u,
+        dev->gate_enabled ? (mt_rate_packed(dev->rate) ? 1u : 0u) : 0u,
+        dev->gate_enabled ? dev->gate_config.scan_shift : 0u,
+        0u, 0u, 0u, 0u, 0u, 0u,
+        dev->gate_enabled ? dev->gate_config.min_floor : 0u,
+    };
+    for (unsigned i = 0; i < 13; ++i) {
+        BS_TRY(bs_write32(dev, BS_MMIO, MT_MAILBOX + 112u + i * 4u, gate_words[i]));
+        BS_TRY(bs_read32(dev, BS_MMIO, MT_MAILBOX + 112u + i * 4u, &actual));
+        if (actual != gate_words[i])
+            return BIRRIASDR_ERROR_STATE;
+    }
     return 0;
 }
 
@@ -313,6 +329,8 @@ int mt_prepare(birriasdr_dev_t *dev, uint32_t packets)
     int result = 0;
     if (dev->usb_lost)
         return BIRRIASDR_ERROR_NO_DEVICE;
+    if (dev->gate_enabled && dev->gate_config.mode == 2 && !mt_rate_packed(dev->rate))
+        return BIRRIASDR_ERROR_INVALID;
     for (unsigned attempt = 0; attempt < 2; ++attempt) {
         if (dev->needs_usb_reset) {
             dev->stats.stage = BIRRIASDR_STAGE_RESET;

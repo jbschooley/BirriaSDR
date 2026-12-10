@@ -308,6 +308,49 @@ int birriasdr_reset_buffer(birriasdr_dev_t *dev);
 int birriasdr_set_recovery(birriasdr_dev_t *dev, uint32_t max_restarts,
                           birriasdr_recovery_cb_t callback, void *context);
 
+/** On-chip NDS32 energy burst gate configuration (mode 0 disables gating). */
+struct birriasdr_gate_config {
+    uint32_t mode;         /**< 0=disabled, 1=gated raw SRAM, 2=gated 20 MS/s compacted dense. */
+    uint32_t thresh_q4;    /**< Energy threshold * 16 (0 => 21 = 1.3125x, else 17..64). */
+    uint32_t post_chunks;  /**< Post-trigger 51.2 us chunks before freeze (0 => 18, max 24). */
+    uint32_t burst_chunks; /**< SRAM chunks per burst (0 => 30, 2..30, forced even in mode 2). */
+    uint32_t scan_shift;   /**< 0=>64, 1=>32, 2=>16 sample probes per 8 KiB chunk. */
+    uint32_t min_floor;    /**< Minimum 16-chunk energy floor clamp (0 => 1024). */
+};
+
+/** Metadata accompanying each firmware-gated I/Q burst (0xf7 header). */
+struct birriasdr_burst_meta {
+    uint32_t burst_id;
+    uint32_t trigger_us;
+    uint32_t win_energy;
+    uint32_t noise_floor;
+    uint32_t samples;      /**< Valid complex samples delivered in iq buffer. */
+    uint16_t flags;        /**< Bit 0: 1 if compacted dense 20 MS/s payloads. */
+};
+
+/** Idle heartbeat telemetry emitted every ~500 ms while gated (0xf8 header). */
+struct birriasdr_heartbeat {
+    uint32_t bursts_sent;
+    uint32_t chunks_scanned;
+    uint32_t noise_floor;
+    uint16_t max_scan_us;
+    uint16_t gate_overruns;
+    uint32_t last_drain_us;
+};
+
+typedef void (*birriasdr_burst_cb_t)(const int16_t *iq,
+                                     const struct birriasdr_burst_meta *meta,
+                                     void *context);
+typedef void (*birriasdr_heartbeat_cb_t)(const struct birriasdr_heartbeat *hb,
+                                         void *context);
+
+/** Configure optional on-chip burst gating while idle; disables when config is NULL or mode==0. */
+int birriasdr_set_gate(birriasdr_dev_t *dev,
+                       const struct birriasdr_gate_config *config,
+                       birriasdr_burst_cb_t burst_cb,
+                       birriasdr_heartbeat_cb_t heartbeat_cb,
+                       void *context);
+
 /** Capture an exact finite number of complex samples into I,Q int16_t pairs.
  * count must be a positive multiple of 2048, with room for 2*count int16_t's.
  * *n_read is initialized to zero and reports any prefix even on error. Samples
