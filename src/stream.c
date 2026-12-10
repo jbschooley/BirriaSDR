@@ -61,7 +61,16 @@ static int decode_payload(struct delivery *delivery, const uint8_t *raw)
 static int receive_burst(void *context, const struct birriasdr_burst_meta *meta, uint16_t packets)
 {
     struct delivery *delivery = context;
+    uint32_t per_pkt;
     if (delivery->active_burst_packets)
+        return BIRRIASDR_ERROR_PROTOCOL;
+    if (meta->flags & 2u)
+        per_pkt = BS_PAYLOAD_BYTES / 2u;
+    else if ((meta->flags & 1u) || bs_packet_samples(delivery->dev) == BS_PACKET_SAMPLES)
+        per_pkt = BS_PACKET_SAMPLES;
+    else
+        per_pkt = bs_packet_samples(delivery->dev);
+    if ((uint32_t)packets * per_pkt > 32u * BS_PACKET_SAMPLES)
         return BIRRIASDR_ERROR_PROTOCOL;
     delivery->active_burst_meta = *meta;
     delivery->active_burst_packets = packets;
@@ -91,8 +100,12 @@ static int receive_payload(void *context, const uint8_t *raw)
         if (!delivery->active_burst_packets ||
             delivery->active_burst_received >= delivery->active_burst_packets)
             return BIRRIASDR_ERROR_PROTOCOL;
-        if ((delivery->active_burst_meta.flags & 1u) ||
-            bs_packet_samples(delivery->dev) == BS_PACKET_SAMPLES) {
+        if (delivery->active_burst_meta.flags & 2u) {
+            n = BS_PAYLOAD_BYTES / 2u;
+            BS_TRY(bs_decode_iq_cs8(raw, delivery->burst_iq + 2u * delivery->active_burst_samples,
+                                    n, delivery->active_burst_meta.cs8_shift));
+        } else if ((delivery->active_burst_meta.flags & 1u) ||
+                   bs_packet_samples(delivery->dev) == BS_PACKET_SAMPLES) {
             n = BS_PACKET_SAMPLES;
             BS_TRY(bs_decode_iq(raw, delivery->burst_iq + 2u * delivery->active_burst_samples, n));
         } else {
@@ -443,7 +456,8 @@ int bs_stream(birriasdr_dev_t *dev, birriasdr_read_async_cb_t callback,
     int result = BIRRIASDR_ERROR_NO_MEMORY;
     if (!dev || (dev->gate_enabled ? !dev->burst_callback : !callback))
         return BIRRIASDR_ERROR_INVALID;
-    if (dev->gate_enabled && dev->gate_config.mode == 2 && dev->rate > 20000000)
+    if (dev->gate_enabled && (dev->gate_config.mode == 2 || dev->gate_config.mode == 3) &&
+        dev->rate > 20000000)
         return BIRRIASDR_ERROR_INVALID;
     if (!dev->gate_enabled && dev->usb_highspeed_only)
         return BIRRIASDR_ERROR_UNSUPPORTED;

@@ -84,6 +84,7 @@ static int consume_frame(struct bs_framer *framer, size_t length)
         if (ext == 0xf7) {
             uint32_t fp;
             uint16_t flags, packets;
+            uint8_t cp_score_q8, cs8_shift;
             struct birriasdr_burst_meta meta;
             if (!framer->burst)
                 return BIRRIASDR_ERROR_PROTOCOL;
@@ -92,6 +93,10 @@ static int consume_frame(struct bs_framer *framer, size_t length)
             packets = (uint16_t)(fp & 0xffffu);
             if (packets < 1u || packets > 32u)
                 return BIRRIASDR_ERROR_PROTOCOL;
+            cp_score_q8 = (uint8_t)(flags >> 8);
+            cs8_shift = (uint8_t)((flags >> 2) & 0x0fu);
+            if (((flags & 3u) == 3u) || ((flags & 2u) && cs8_shift > 6u))
+                return BIRRIASDR_ERROR_PROTOCOL;
             meta = (struct birriasdr_burst_meta){
                 .burst_id = bs_get_le32(frame + 4),
                 .trigger_us = bs_get_le32(frame + 8),
@@ -99,8 +104,18 @@ static int consume_frame(struct bs_framer *framer, size_t length)
                 .noise_floor = bs_get_le32(frame + 16),
                 .samples = 0,
                 .flags = flags,
+                .cp_score_q8 = cp_score_q8,
+                .cs8_shift = cs8_shift,
             };
             return framer->burst(framer->context, &meta, packets);
+        }
+        if (ext == 0xf9) {
+            if (!framer->heartbeat)
+                return BIRRIASDR_ERROR_PROTOCOL;
+            framer->cp_rejected = bs_get_le32(frame + 4);
+            framer->last_cp_us = bs_get_le32(frame + 8);
+            framer->max_cp_us = bs_get_le32(frame + 12);
+            return 0;
         }
         if (ext == 0xf8) {
             uint32_t w16;
@@ -115,6 +130,9 @@ static int consume_frame(struct bs_framer *framer, size_t length)
                 .max_scan_us = (uint16_t)(w16 & 0xffffu),
                 .gate_overruns = (uint16_t)(w16 >> 16),
                 .last_drain_us = bs_get_le32(frame + 20),
+                .cp_rejected = framer->cp_rejected,
+                .last_cp_us = framer->last_cp_us,
+                .max_cp_us = framer->max_cp_us,
             };
             return framer->heartbeat(framer->context, &hb);
         }
@@ -199,5 +217,18 @@ int bs_decode_iq_halved(const uint8_t *raw, int16_t *iq, size_t words)
             return BIRRIASDR_ERROR_PROTOCOL;
     for (size_t n = 0; n < words; n += 4)
         BS_TRY(bs_decode_iq(raw + n * 4, iq + n, 2));
+    return 0;
+}
+
+int bs_decode_iq_cs8(const uint8_t *raw, int16_t *iq, size_t samples, uint8_t shift)
+{
+    if (!raw || !iq || shift > 6u)
+        return BIRRIASDR_ERROR_INVALID;
+    for (size_t n = 0; n < samples; ++n) {
+        uint16_t q = (uint16_t)(int16_t)(int8_t)raw[n * 2u] << shift;
+        uint16_t i = (uint16_t)(int16_t)(int8_t)raw[n * 2u + 1u] << shift;
+        iq[n * 2u] = (int16_t)i;
+        iq[n * 2u + 1u] = (int16_t)q;
+    }
     return 0;
 }

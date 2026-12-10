@@ -126,6 +126,9 @@ struct bs_framer {
     uint32_t gaps;
     uint64_t packets;
     unsigned acknowledgements;
+    uint32_t cp_rejected;
+    uint32_t last_cp_us;
+    uint32_t max_cp_us;
     bs_payload_fn payload;
     bs_gap_fn gap;
     bs_burst_fn burst;
@@ -160,6 +163,7 @@ int bs_framer_feed(struct bs_framer *framer, const uint8_t *data, size_t length)
 int bs_framer_finish(const struct bs_framer *framer, uint64_t expected);
 int bs_decode_iq(const uint8_t *raw, int16_t *iq, size_t samples);
 int bs_decode_iq_halved(const uint8_t *raw, int16_t *iq, size_t words);
+int bs_decode_iq_cs8(const uint8_t *raw, int16_t *iq, size_t samples, uint8_t shift);
 
 /* At 10 and 20 MSps the capture packer pads each 16-byte record with two zero
  * words, so a packet carries half as many samples.

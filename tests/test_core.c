@@ -158,6 +158,22 @@ static void test_halved_samples(void)
     CHECK(bs_decode_iq_halved(raw, iq, 8) == BIRRIASDR_ERROR_PROTOCOL);
 }
 
+/* Mode 3 adaptive cs8 samples pack Q then I as int8_t bytes. */
+static void test_cs8_samples(void)
+{
+    const uint8_t raw[6] = {
+        0x80u, 0x7fu, /* Q=-128, I=127 */
+        0xffu, 0x01u, /* Q=-1, I=1 */
+        0x00u, 0xd8u  /* Q=0, I=-40 */
+    };
+    int16_t iq[6];
+    CHECK(bs_decode_iq_cs8(raw, iq, 3, 0) == 0);
+    CHECK(iq[0] == 127 && iq[1] == -128 && iq[2] == 1 && iq[3] == -1 && iq[4] == -40 && iq[5] == 0);
+    CHECK(bs_decode_iq_cs8(raw, iq, 3, 6) == 0);
+    CHECK(iq[0] == 8128 && iq[1] == -8192 && iq[2] == 64 && iq[3] == -64 && iq[4] == -2560 && iq[5] == 0);
+    CHECK(bs_decode_iq_cs8(raw, iq, 3, 7) == BIRRIASDR_ERROR_INVALID);
+}
+
 /* A start acknowledgment may arrive fragmented beside sample events. Reject
  * duplicate/nonzero ACKs and carry packet sequence through its wire rollover.
  */
@@ -362,6 +378,21 @@ static void make_hb_frame(uint8_t hb[48], uint32_t seq, uint32_t nonce)
     bs_put_le32(hb + 40, nonce);
 }
 
+static void make_cp_frame(uint8_t cp[48], uint32_t seq, uint32_t nonce,
+                          uint32_t cp_rejected, uint32_t last_cp_us, uint32_t max_cp_us)
+{
+    memset(cp, 0, 48);
+    bs_put_le32(cp, 0x3800002c);
+    bs_put_le32(cp + 4, cp_rejected);
+    bs_put_le32(cp + 8, last_cp_us);
+    bs_put_le32(cp + 12, max_cp_us);
+    bs_put_le32(cp + 24, 0x38000014);
+    cp[28] = 0xed;
+    cp[32] = 0xf9;
+    bs_put_le32(cp + 36, seq);
+    bs_put_le32(cp + 40, nonce);
+}
+
 static void make_burst_frame(uint8_t bh[48], uint32_t seq, uint32_t nonce, uint16_t flags, uint16_t pkts)
 {
     memset(bh, 0, 48);
@@ -449,6 +480,43 @@ static void test_burst_framing(void)
     bh[24] ^= 1;
     CHECK(bs_framer_feed(&bad_pkts, bh, sizeof(bh)) == BIRRIASDR_ERROR_PROTOCOL);
 
+    /* 0xf9 CP telemetry + 0xf8 heartbeat + 0xf7 Mode 3 cs8 flags */
+    {
+        uint8_t cp[48], stream3[48 + 48 + 48];
+        uint16_t m3_flags = (uint16_t)((77u << 8) | (3u << 2) | 2u);
+        make_cp_frame(cp, 0, 0xabcdef01u, 11, 610, 740);
+        make_burst_frame(bh, 0, 0xabcdef01u, m3_flags, 7);
+        memcpy(stream3, cp, 48);
+        memcpy(stream3 + 48, hb, 48);
+        memcpy(stream3 + 96, bh, 48);
+        for (size_t split = 0; split <= sizeof(stream3); split += 7) {
+            struct burst_obs obs3 = {0};
+            struct bs_framer f3 = {
+                .nonce = 0xabcdef01u,
+                .payload = observe_dense_payload,
+                .burst = observe_burst_hdr,
+                .heartbeat = observe_hb,
+                .context = &obs3,
+            };
+            CHECK(bs_framer_feed(&f3, stream3, split) == 0);
+            CHECK(bs_framer_feed(&f3, stream3 + split, sizeof(stream3) - split) == 0);
+            CHECK(obs3.hb_count == 1 && obs3.hb.cp_rejected == 11);
+            CHECK(obs3.hb.last_cp_us == 610 && obs3.hb.max_cp_us == 740);
+            CHECK(obs3.hdr_count == 1 && obs3.meta.flags == m3_flags);
+            CHECK(obs3.meta.cp_score_q8 == 77 && obs3.meta.cs8_shift == 3);
+        }
+        struct burst_obs obs3 = {0};
+        struct bs_framer no_hb_for_cp = {.nonce = 0xabcdef01u, .burst = observe_burst_hdr, .context = &obs3};
+        CHECK(bs_framer_feed(&no_hb_for_cp, cp, sizeof(cp)) == BIRRIASDR_ERROR_PROTOCOL);
+
+        struct bs_framer bad_shift = {.nonce = 0xabcdef01u, .burst = observe_burst_hdr, .context = &obs3};
+        make_burst_frame(bh, 0, 0xabcdef01u, (uint16_t)((7u << 2) | 2u), 7);
+        CHECK(bs_framer_feed(&bad_shift, bh, sizeof(bh)) == BIRRIASDR_ERROR_PROTOCOL);
+        bad_shift = (struct bs_framer){.nonce = 0xabcdef01u, .burst = observe_burst_hdr, .context = &obs3};
+        make_burst_frame(bh, 0, 0xabcdef01u, 3u, 7);
+        CHECK(bs_framer_feed(&bad_shift, bh, sizeof(bh)) == BIRRIASDR_ERROR_PROTOCOL);
+    }
+
     /* Validate birriasdr_set_gate bounds cleanly */
     birriasdr_dev_t dev = {0};
     atomic_init(&dev.run_state, BS_IDLE);
@@ -468,6 +536,26 @@ static void test_burst_framing(void)
     cfg.burst_chunks = 30;
     CHECK(birriasdr_set_gate(&dev, &cfg, bcb, NULL, dummy) == 0);
     CHECK(dev.gate_enabled && dev.gate_config.mode == 2);
+    cfg.mode = 3;
+    cfg.burst_chunks = 30;
+    CHECK(birriasdr_set_gate(&dev, &cfg, bcb, NULL, dummy) == BIRRIASDR_ERROR_INVALID);
+    cfg.burst_chunks = 2;
+    CHECK(birriasdr_set_gate(&dev, &cfg, bcb, NULL, dummy) == BIRRIASDR_ERROR_INVALID);
+    cfg.burst_chunks = 10;
+    CHECK(birriasdr_set_gate(&dev, &cfg, bcb, NULL, dummy) == BIRRIASDR_ERROR_INVALID);
+    cfg.burst_chunks = 28;
+    cfg.cp_thresh_q8 = 256;
+    CHECK(birriasdr_set_gate(&dev, &cfg, bcb, NULL, dummy) == BIRRIASDR_ERROR_INVALID);
+    cfg.cp_thresh_q8 = 48;
+    cfg.burst_chunks = 24;
+    CHECK(birriasdr_set_gate(&dev, &cfg, bcb, NULL, dummy) == BIRRIASDR_ERROR_INVALID);
+    cfg.burst_chunks = 28;
+    CHECK(birriasdr_set_gate(&dev, &cfg, bcb, NULL, dummy) == 0);
+    CHECK(dev.gate_enabled && dev.gate_config.mode == 3 && dev.gate_config.cp_thresh_q8 == 48);
+    cfg.burst_chunks = 0;
+    CHECK(birriasdr_set_gate(&dev, &cfg, bcb, NULL, dummy) == 0);
+    cfg.mode = 4;
+    CHECK(birriasdr_set_gate(&dev, &cfg, bcb, NULL, dummy) == BIRRIASDR_ERROR_INVALID);
     CHECK(birriasdr_set_gate(&dev, NULL, NULL, NULL, NULL) == 0);
     CHECK(!dev.gate_enabled);
     dev.usb_highspeed_only = true;
@@ -482,6 +570,7 @@ int main(void)
     test_gap_events();
     test_samples();
     test_halved_samples();
+    test_cs8_samples();
     test_events();
     test_all_sample_values();
     test_image();

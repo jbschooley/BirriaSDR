@@ -135,9 +135,14 @@ static int parse_arguments(int argc, char **argv, struct arguments *args)
                 return -1;
         } else if (!strcmp(flag, "--gate-mode")) {
             uint64_t m;
-            if (parse_u64(val, &m, false) || (m != 1 && m != 2))
+            if (parse_u64(val, &m, false) || (m != 1 && m != 2 && m != 3))
                 return -1;
             args->gate.mode = (uint32_t)m;
+        } else if (!strcmp(flag, "--cp-thresh")) {
+            uint64_t q;
+            if (parse_u64(val, &q, true) || q > 255)
+                return -1;
+            args->gate.cp_thresh_q8 = (uint32_t)q;
         } else if (!strcmp(flag, "--thresh")) {
             uint64_t q;
             if (parse_u64(val, &q, true) || q > 64)
@@ -221,10 +226,10 @@ static void on_burst(const int16_t *iq, const struct birriasdr_burst_meta *meta,
         st->cursor_samples += st->pad_samples;
     }
 
-    fprintf(stderr, "burst id=%u trig_us=%u W=%u F=%u ratio=%.2f samp=%u flags=%u\n",
+    fprintf(stderr, "burst id=%u trig_us=%u W=%u F=%u ratio=%.2f samp=%u flags=%u cp=%u shift=%u\n",
             meta->burst_id, meta->trigger_us, meta->win_energy, meta->noise_floor,
             meta->noise_floor ? (double)meta->win_energy / (double)meta->noise_floor : 0.0,
-            meta->samples, meta->flags);
+            meta->samples, meta->flags, meta->cp_score_q8, meta->cs8_shift);
 
     if (interrupted || st->io_error)
         birriasdr_cancel_async(st->dev);
@@ -235,9 +240,12 @@ static void on_heartbeat(const struct birriasdr_heartbeat *hb, void *context)
     struct capture_state *st = context;
     st->last_hb = *hb;
     st->have_hb = true;
-    fprintf(stderr, "hb bursts=%u scanned=%u floor=%u max_scan_us=%u last_drain_us=%u overruns=%u\n",
+    fprintf(stderr,
+            "hb bursts=%u scanned=%u floor=%u max_scan_us=%u last_drain_us=%u overruns=%u "
+            "cp_rej=%u last_cp_us=%u max_cp_us=%u\n",
             hb->bursts_sent, hb->chunks_scanned, hb->noise_floor,
-            hb->max_scan_us, hb->last_drain_us, hb->gate_overruns);
+            hb->max_scan_us, hb->last_drain_us, hb->gate_overruns,
+            hb->cp_rejected, hb->last_cp_us, hb->max_cp_us);
     if (interrupted)
         birriasdr_cancel_async(st->dev);
 }
@@ -297,9 +305,9 @@ int main(int argc, char **argv)
         fprintf(stderr,
                 "Usage: %s --list |\n"
                 "       %s [--frequency HZ] [--rate 10000000|20000000|40000000|80000000]\n"
-                "          [--gain default|LNA,LPF,DIG] [--gate-mode 1|2] [--thresh Q4]\n"
+                "          [--gain default|LNA,LPF,DIG] [--gate-mode 1|2|3] [--thresh Q4]\n"
                 "          [--post N] [--chunks N] [--scan-shift 0|1|2] [--min-floor N]\n"
-                "          [--seconds SEC] [--out PREFIX]\n",
+                "          [--cp-thresh Q8] [--seconds SEC] [--out PREFIX]\n",
                 argv[0], argv[0]);
         return 1;
     }
@@ -388,15 +396,18 @@ int main(int argc, char **argv)
 
     double usb_mb_s = wall > 0.0 ? (double)stats.usb_bytes / (1e6 * wall) : 0.0;
     fprintf(stderr,
-            "summary wall_s=%.2f bursts=%llu samples=%llu usb_bytes=%llu usb_mb_s=%.3f "
-            "max_scan_us=%u last_drain_us=%u noise_floor=%u overruns=%u "
+            "summary wall_s=%.2f bursts=%llu cp_rej=%u samples=%llu usb_bytes=%llu usb_mb_s=%.3f "
+            "max_scan_us=%u last_cp_us=%u max_cp_us=%u last_drain_us=%u noise_floor=%u overruns=%u "
             "stream=%s firmware_state=%u stage=%d reset=%s dma_errors=%u\n",
             wall,
             (unsigned long long)st.bursts_delivered,
+            st.last_hb.cp_rejected,
             (unsigned long long)st.samples_delivered,
             (unsigned long long)stats.usb_bytes,
             usb_mb_s,
             st.last_hb.max_scan_us,
+            st.last_hb.last_cp_us,
+            st.last_hb.max_cp_us,
             st.last_hb.last_drain_us,
             st.last_hb.noise_floor,
             st.last_hb.gate_overruns,

@@ -310,12 +310,15 @@ int birriasdr_set_recovery(birriasdr_dev_t *dev, uint32_t max_restarts,
 
 /** On-chip NDS32 energy burst gate configuration (mode 0 disables gating). */
 struct birriasdr_gate_config {
-    uint32_t mode;         /**< 0=disabled, 1=gated raw SRAM, 2=gated 20 MS/s compacted dense. */
+    uint32_t mode;         /**< 0=disabled, 1=gated raw SRAM, 2=gated 20 MS/s compacted dense,
+                            *   3=gated 20 MS/s compacted adaptive 8-bit cs8. */
     uint32_t thresh_q4;    /**< Energy threshold * 16 (0 => 21 = 1.3125x, else 17..64). */
     uint32_t post_chunks;  /**< Post-trigger 51.2 us chunks before freeze (0 => 18, max 24). */
-    uint32_t burst_chunks; /**< SRAM chunks per burst (0 => 30, 2..30, forced even in mode 2). */
+    uint32_t burst_chunks; /**< SRAM chunks per burst (0 => 30 or 28 in mode 3; 2..30, even in mode 2,
+                            *   4..28 mult-of-4 in mode 3). */
     uint32_t scan_shift;   /**< 0=>64, 1=>32, 2=>16 sample probes per 8 KiB chunk. */
     uint32_t min_floor;    /**< Minimum 16-chunk energy floor clamp (0 => 1024). */
+    uint32_t cp_thresh_q8; /**< Stage 2 frozen-SRAM CP verifier threshold Q8 (0=disabled, 1..255). */
 };
 
 /** Metadata accompanying each firmware-gated I/Q burst (0xf7 header). */
@@ -325,10 +328,13 @@ struct birriasdr_burst_meta {
     uint32_t win_energy;
     uint32_t noise_floor;
     uint32_t samples;      /**< Valid complex samples delivered in iq buffer. */
-    uint16_t flags;        /**< Bit 0: 1 if compacted dense 20 MS/s payloads. */
+    uint16_t flags;        /**< Bit 0: mode 2 compacted, bit 1: mode 3 cs8,
+                            *   bits 2..5: cs8_shift, bits 8..15: cp_score_q8. */
+    uint8_t cp_score_q8;
+    uint8_t cs8_shift;
 };
 
-/** Idle heartbeat telemetry emitted every ~500 ms while gated (0xf8 header). */
+/** Idle heartbeat telemetry emitted every ~500 ms while gated (0xf8 + optional 0xf9 headers). */
 struct birriasdr_heartbeat {
     uint32_t bursts_sent;
     uint32_t chunks_scanned;
@@ -336,6 +342,9 @@ struct birriasdr_heartbeat {
     uint16_t max_scan_us;
     uint16_t gate_overruns;
     uint32_t last_drain_us;
+    uint32_t cp_rejected;
+    uint32_t last_cp_us;
+    uint32_t max_cp_us;
 };
 
 typedef void (*birriasdr_burst_cb_t)(const int16_t *iq,
