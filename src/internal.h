@@ -5,7 +5,9 @@
 #define BIRRIASDR_INTERNAL_H
 
 #include "birriasdr.h"
+#ifndef BIRRIASDR_ANDROID_USBFS
 #include <libusb.h>
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -65,8 +67,12 @@ struct bs_usb_id {
 };
 
 struct birriasdr_dev {
+#ifdef BIRRIASDR_ANDROID_USBFS
+    int usb_fd;
+#else
     libusb_context *usb;
     libusb_device_handle *handle;
+#endif
     int interface_number;
     int lock_fd;
     uint8_t ep_in, ep_command, ep_download;
@@ -146,6 +152,13 @@ int bs_usb_error(int error);
 int bs_control(birriasdr_dev_t *dev, uint8_t type, uint8_t request,
                uint16_t value, uint16_t index, uint8_t *data, uint16_t length);
 int bs_bulk_out(birriasdr_dev_t *dev, uint8_t endpoint, const uint8_t *data, int length);
+int bs_bulk_in(birriasdr_dev_t *dev, uint8_t ep, uint8_t *data, int length,
+               int *actual, unsigned timeout_ms);
+#ifdef BIRRIASDR_ANDROID_USBFS
+int bs_usb_open_fd(birriasdr_dev_t **out, int fd, uint16_t vid, uint16_t pid,
+                   int iface, uint8_t ep_in, uint8_t ep_cmd, uint8_t ep_dl,
+                   bool highspeed_only);
+#endif
 int bs_usb_prepare_endpoints(birriasdr_dev_t *dev);
 int bs_usb_recover(birriasdr_dev_t *dev);
 int bs_read32(birriasdr_dev_t *dev, enum bs_space space, uint32_t address, uint32_t *value);

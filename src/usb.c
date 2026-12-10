@@ -3,7 +3,7 @@
  * Register transport/endpoint conventions adapted from the mt76 userland driver.
  * See LICENSES/BSD-3-Clause-Clear.txt for retained upstream notices.
  */
-#include "internal.h"
+#include "usb_ids.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -12,24 +12,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-/* Enumerate known identities without assuming identical RF wiring across boards. */
-static const struct bs_usb_id devices[] = {
-    {0x3574, 0x6211, "COMFAST MT7961 / MT7972", &bs_mt7921_backend, true, 0, 0},
-    /* The tested EDUP AX3000 cannot calibrate below 2179 MHz. */
-    {0x0e8d, 0x7961, "MediaTek MT7961 / MT7972, generic ID", &bs_mt7921_backend, true,
-     UINT64_C(2190000000), 0},
-    {0x0e8d, 0x7925, "MT7925 USB (not implemented)", &bs_mt7925_backend, false, 0, 0},
-    {0x0846, 0x9050, "Netgear A8500 MT7925 (not implemented)", &bs_mt7925_backend, false, 0, 0},
-    {0x0846, 0x9072, "Netgear A9000 MT7925 (not implemented)", &bs_mt7925_backend, false, 0, 0}
-};
-
 /* A NULL match excludes arbitrary Wi-Fi devices from probing or register writes. */
 const struct bs_usb_id *bs_lookup_id(uint16_t vid, uint16_t pid)
 {
-    for (size_t i = 0; i < sizeof(devices) / sizeof(devices[0]); ++i)
-        if (devices[i].vid == vid && devices[i].pid == pid)
-            return &devices[i];
-    return NULL;
+    return bs_find_usb_id(vid, pid);
 }
 
 /* Normalize transport errors so applications need not include libusb headers. */
@@ -98,6 +84,22 @@ int bs_bulk_out(birriasdr_dev_t *dev, uint8_t ep, const uint8_t *data, int lengt
     if (result < 0)
         return bs_usb_error(result);
     return actual == length ? 0 : BIRRIASDR_ERROR_IO;
+}
+
+/* Read one bulk-IN packet or event, preserving any partial count on timeout. */
+int bs_bulk_in(birriasdr_dev_t *dev, uint8_t ep, uint8_t *data, int length,
+               int *actual, unsigned timeout_ms)
+{
+    int transferred = 0;
+    int result = libusb_bulk_transfer(dev->handle, ep, data, length,
+                                      &transferred, timeout_ms);
+    if (actual)
+        *actual = transferred >= 0 ? transferred : 0;
+    if (result == LIBUSB_SUCCESS)
+        return 0;
+    if (result == LIBUSB_ERROR_TIMEOUT)
+        return BIRRIASDR_ERROR_TIMEOUT;
+    return bs_usb_error(result);
 }
 
 /* Old aggregated I/Q can be larger than a ROM reply buffer. Drain with full

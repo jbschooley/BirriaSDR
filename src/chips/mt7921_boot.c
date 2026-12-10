@@ -161,11 +161,11 @@ static int rom_command(birriasdr_dev_t *dev, uint8_t command,
     deadline = bs_now_ns() + UINT64_C(3000000000);
     do {
         int actual = 0;
-        int result = libusb_bulk_transfer(dev->handle, dev->ep_in, reply, sizeof(reply), &actual, 500);
-        if (result == LIBUSB_ERROR_TIMEOUT)
+        int result = bs_bulk_in(dev, dev->ep_in, reply, (int)sizeof(reply), &actual, 500);
+        if (result == BIRRIASDR_ERROR_TIMEOUT)
             continue;
         if (result < 0)
-            return bs_usb_error(result);
+            return result;
         if (actual >= 36 && bs_get_le32(reply) >> 27 == 7 &&
             reply[29] == dev->command_sequence) {
             *status = reply[32];
