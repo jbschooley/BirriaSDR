@@ -187,6 +187,22 @@ static void test_failures(void)
     model.fail_address = 0x83000108;
     CHECK(mt_restore_gain(&dev) == BIRRIASDR_ERROR_IO && dev.mt7921.gain_saved);
     CHECK(mt_restore_gain(&dev) == 0 && !dev.mt7921.gain_saved);
+
+    /* Stale analog/PHY force bits surviving WFSYS reset must be cleared cleanly
+     * before saving the unforced baseline, without rejecting a warm restart.
+     */
+    initialize(&model, &dev);
+    put(&model, 0, 0x830000c4, 0x4949490f);
+    put(&model, 0, 0x83000150, 0x80501234);
+    put(&model, 0, 0x830000d0, 1u << 27);
+    put(&model, 17, 0x768, 0x8a551234);
+    CHECK(mt_apply_gain(&dev) == 0 && dev.mt7921.gain_saved);
+    CHECK((dev.mt7921.gain_baseline[0] & 7u) == 0);
+    CHECK((dev.mt7921.gain_baseline[2] & 0x80000000u) == 0);
+    CHECK((dev.mt7921.gain_baseline[3] & 0x80000000u) == 0);
+    CHECK((get(&model, 0, 0x830000d0) & (1u << 27)) == 0);
+    CHECK(mt_restore_gain(&dev) == 0 && !dev.mt7921.gain_saved);
+    CHECK((get(&model, 17, 0x768) & 0x80000000u) == 0);
 }
 
 /* Repeated updates retain the boot baseline, preserve unowned fields and roll

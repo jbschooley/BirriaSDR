@@ -116,8 +116,28 @@ static int gain_values(const struct birriasdr_gain *gain, uint32_t values[4])
     return 0;
 }
 
+/* Release stale gain force bits left behind by an unclean prior exit (WFSYS
+ * reset does not reliably clear RF 0x768[31]). Clear digital/PHY forces before
+ * releasing the analog clamp, matching mt_restore_gain() order.
+ */
+static int clear_stale_gain_forces(birriasdr_dev_t *dev, const uint32_t before[4],
+                                   uint32_t coarse)
+{
+    if (before[2] & 0x80000000u)
+        BS_TRY(bs_update32(dev, BS_MMIO, gain_addresses[2], 0x80000000u, 0));
+    if (before[0] & 7u)
+        BS_TRY(bs_update32(dev, BS_MMIO, gain_addresses[0], 7u, 0));
+    if (coarse & (1u << 27))
+        BS_TRY(bs_update32(dev, BS_MMIO, 0x830000d0, 1u << 27, 0));
+    if (before[3] & 0x80000000u)
+        BS_TRY(mt_rf_update(dev, MT_RX_PORT, gain_addresses[3], 0x80000000u, 0));
+    return 0;
+}
+
 /* Each read boots into an unforced baseline. Save it even in released mode so
  * a later manual update cannot mistake its own force bits for the baseline.
+ * If an unclean prior exit left stale force bits set across WFSYS reset, clear
+ * and verify them before snapshotting the unforced baseline.
  * Only the capture owner may call this initialization, before releasing GO.
  */
 int mt_apply_gain(birriasdr_dev_t *dev)
@@ -126,9 +146,15 @@ int mt_apply_gain(birriasdr_dev_t *dev)
     BS_TRY(gain_values(&dev->gain, values));
     BS_TRY(gain_snapshot(dev, before));
     BS_TRY(bs_read32(dev, BS_MMIO, 0x830000d0, &coarse));
-    if ((before[0] & 7) || (before[2] & 0x80000000) ||
-        (before[3] & 0x80000000) || (coarse & (1u << 27)))
-        return BIRRIASDR_ERROR_STATE;
+    if ((before[0] & 7u) || (before[2] & 0x80000000u) ||
+        (before[3] & 0x80000000u) || (coarse & (1u << 27))) {
+        BS_TRY(clear_stale_gain_forces(dev, before, coarse));
+        BS_TRY(gain_snapshot(dev, before));
+        BS_TRY(bs_read32(dev, BS_MMIO, 0x830000d0, &coarse));
+        if ((before[0] & 7u) || (before[2] & 0x80000000u) ||
+            (before[3] & 0x80000000u) || (coarse & (1u << 27)))
+            return BIRRIASDR_ERROR_STATE;
+    }
     memcpy(dev->mt7921.gain_baseline, before, sizeof(before));
     dev->mt7921.gain_saved = true;
     return dev->manual ? gain_transaction(dev, before, values, true) : 0;

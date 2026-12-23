@@ -238,12 +238,28 @@ Java_dev_local_v2xcapture_Mt7921Native_nativeStreamGated(JNIEnv *env, jclass cls
     rc = birriasdr_read_async(dev, NULL, NULL, 16, 16384);
     birriasdr_set_gate(dev, NULL, NULL, NULL, NULL);
     if (rc < 0) {
-        set_last_error("read_async ended: %s (%d)", birriasdr_strerror(rc), rc);
+        struct birriasdr_stream_stats st;
+        memset(&st, 0, sizeof(st));
+        birriasdr_get_stream_stats(dev, &st);
+        set_last_error("read_async ended: %s (%d, stage=%u, fw=%u)",
+                       birriasdr_strerror(rc), rc, (unsigned)st.stage,
+                       (unsigned)st.firmware_state);
         LOGW("%s", g_last_err);
     } else {
         LOGI("read_async completed cleanly");
     }
     return rc;
+}
+
+JNIEXPORT void JNICALL
+Java_dev_local_v2xcapture_Mt7921Native_nativeRequestUsbReset(JNIEnv *env, jclass cls, jlong handle)
+{
+    (void)env;
+    (void)cls;
+    if (!handle)
+        return;
+    birriasdr_dev_t *dev = (birriasdr_dev_t *)(uintptr_t)handle;
+    dev->needs_usb_reset = true;
 }
 
 JNIEXPORT void JNICALL

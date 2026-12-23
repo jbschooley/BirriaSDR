@@ -577,18 +577,18 @@ gate_init:
 .Lg_cp_dly:
     swi $r0, [$gp + GV_CP_DELAY]
 
-    /* thresh_q4 (+116): default 21, clamp 17..64, delta = thresh_q4 - 16 */
+    /* thresh_q4 (+116): default 20, clamp 17..64, delta = thresh_q4 - 16 */
     lwi $r0, [$fp + 116]
-    movi $r1, 21
+    movi $r1, 20
     movi $r2, 17
     movi $r3, 64
     jal clamp_cfg
     addi $r0, $r0, -16
     swi $r0, [$gp + GV_CFG_DELTA]
 
-    /* post_chunks (+120): default 18, clamp 1..24 */
+    /* post_chunks (+120): default 22 (1126 us post / 410 us pre in 30-chunk, 307 us pre in 28-chunk), clamp 1..24 */
     lwi $r0, [$fp + 120]
-    movi $r1, 18
+    movi $r1, 22
     movi $r2, 1
     movi $r3, 24
     jal clamp_cfg
