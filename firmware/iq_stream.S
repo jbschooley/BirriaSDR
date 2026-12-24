@@ -172,8 +172,8 @@ clear_ring:
     swi $r0, [$r6 + 4]
     movi $r0, 1
     swi $r0, [$r6 - 244] /* 0x5400020c: reset TX0 DMA index */
-    movi $r0, 0
-    swi $r0, [$r6 + 8]
+    movi $r4, 0          /* sequence */
+    swi $r4, [$r6 + 8]
     lwi $r0, [$r6 - 248]
     ori $r0, $r0, 1      /* TX enabled; RX remains disabled */
     swi $r0, [$r6 - 248]
@@ -183,7 +183,6 @@ clear_ring:
     load32 $r0, BOOT_MAGIC
     swi $r0, [$fp]
     dsb
-    movi $r4, 0          /* sequence */
     movi $r5, 0          /* producer index */
     swi $r4, [$fp + 108]
     load32 $r2, 0x5f5e000
@@ -401,7 +400,6 @@ obs_prod_step:
     movi $r3, 1
     jr $lp
 .Lobs_step_fail:
-    movi $r3, 0
     jr $lp
 
     /* Observe the live capture even while USB is stalled.
@@ -523,14 +521,13 @@ gate_submit_ev48:
     swi $r3, [$r0 + 12]
     beqz $r1, .L_sub_ev48_desc
     load32 $r1, ((48 << 16) | (1 << 14) | PAYLOAD_BYTES)
-    swi $r1, [$r0 + 4]
     addi $r4, $r4, 1
     swi $r4, [$fp + 40]
     j .L_sub_kick
 .L_sub_ev48_desc:
     load32 $r1, ((44 << 16) | (1 << 14) | 4)
-    swi $r1, [$r0 + 4]
 .L_sub_kick:
+    swi $r1, [$r0 + 4]
     dsb
     addi $r5, $r5, 1
     andi $r5, $r5, (RING_COUNT - 1)
@@ -555,14 +552,14 @@ clamp_cfg:
     jr $lp
 
 gate_init:
-    load32 $gp, GATE_VARS
+    addi $gp, $r7, 0x240
     movi $r0, 0
-    swi $r0, [$fp + 136]     /* bursts_sent */
-    swi $r0, [$fp + 140]     /* chunks_scanned */
-    swi $r0, [$fp + 144]     /* noise_floor */
-    swi $r0, [$fp + 148]     /* max_scan_us */
-    swi $r0, [$fp + 152]     /* last_drain_us */
-    swi $r0, [$fp + 156]     /* gate_overruns */
+    addi $r1, $fp, 136
+    movi $r2, 6
+1:
+    swi.bi $r0, [$r1], 4
+    addi $r2, $r2, -1
+    bnez $r2, 1b
     swi $r0, [$fp + 168]     /* cp_rejected */
     swi $r0, [$fp + 172]     /* last_cp_us */
     swi $r0, [$fp + 176]     /* max_cp_us */
@@ -586,9 +583,9 @@ gate_init:
     addi $r0, $r0, -16
     swi $r0, [$gp + GV_CFG_DELTA]
 
-    /* post_chunks (+120): default 22 (1126 us post / 410 us pre in 30-chunk, 307 us pre in 28-chunk), clamp 1..24 */
+    /* post_chunks (+120): default 16 (adaptive: +4 -> 20 when W > limit + F/32), clamp 1..24 */
     lwi $r0, [$fp + 120]
-    movi $r1, 22
+    movi $r1, 16
     movi $r2, 1
     movi $r3, 24
     jal clamp_cfg
@@ -777,13 +774,22 @@ gate_scan_chunk:
     add $r1, $r0, $r1        /* limit = F + ((F >> 4) * delta) */
     slt $r2, $r1, $r3        /* W > limit (unsigned) */
     beqz $r2, .Lg_upd_flr
+    swi $r3, [$gp + GV_TRIG_W]
+    swi $r0, [$gp + GV_TRIG_F]
+    /* Adaptive post_chunks when host left +120 == 0: 16 (717 us pre) for weak/slow
+     * triggers (W <= limit + F/32), +4 -> 20 (512 us pre) for stronger triggers. */
+    srli $r2, $r0, 5
+    add $r2, $r1, $r2
+    lwi $r1, [$gp + GV_CFG_POST]
+    slt $r2, $r2, $r3
+    beqz $r2, 1f
+    lwi $r0, [$fp + 120]
+    bnez $r0, 1f
+    addi $r1, $r1, 4
+1:
+    swi $r1, [$gp + GV_POST_LEFT]
     jal rd_us
     swi $r0, [$gp + GV_TRIG_US]
-    swi $r3, [$gp + GV_TRIG_W]
-    lwi $r0, [$fp + 144]
-    swi $r0, [$gp + GV_TRIG_F]
-    lwi $r1, [$gp + GV_CFG_POST]
-    swi $r1, [$gp + GV_POST_LEFT]
     j gate_poll
 
 .Lg_upd_flr:
@@ -1185,8 +1191,8 @@ gate_cp_check:
     bgez $r3, 1f
     subri $r3, $r3, 0
 1:
-    slt $r0, $r9, $r3
-    beqz $r0, 2f
+    slt $r15, $r9, $r3
+    beqz $r15, 2f
     addi $r9, $r3, 0
 2:
     jr $lp
@@ -1203,7 +1209,6 @@ gate_cp_check:
     lwi $r0, [$r1]
     slli $r3, $r0, 18
     jal .Lg_m3_max_abs
-    lwi $r0, [$r1]
     slli $r3, $r0, 2
     jal .Lg_m3_max_abs
     addi $r1, $r1, 512
@@ -1267,9 +1272,9 @@ gate_cp_check:
     j .Lg_send_f5
 
 .Lg_pack_prep:
-    load32 $r3, STAGE_BUF
+    addi $r3, $r7, 0x1000
 .Lg_pack_chunk:
-    load32 $r0, STAGE_BUF
+    addi $r0, $r7, 0x1000
     sub $r0, $r3, $r0
     lwi $r2, [$fp + 112]
     addi $r2, $r2, -3
@@ -1334,11 +1339,11 @@ gate_cp_check:
     slli $r0, $r1, 19
     bnez $r0, .Lg_m3_word
 .Lg_pack_next_chk:
-    load32 $r0, (STAGE_BUF + PAYLOAD_BYTES)
+    addi $r0, $r7, 0x3000
     slt $r0, $r3, $r0
     bnez $r0, .Lg_pack_chunk
     dsb
-    load32 $r0, STAGE_BUF
+    addi $r0, $r7, 0x1000
 
 .Lg_send_f5:
     jal submit_f5
