@@ -537,11 +537,11 @@ static void test_burst_framing(void)
     CHECK(birriasdr_set_gate(&dev, &cfg, bcb, NULL, dummy) == 0);
     CHECK(dev.gate_enabled && dev.gate_config.mode == 2);
     cfg.mode = 3;
+    cfg.burst_chunks = 29;
+    CHECK(birriasdr_set_gate(&dev, &cfg, bcb, NULL, dummy) == BIRRIASDR_ERROR_INVALID);
     cfg.burst_chunks = 30;
-    CHECK(birriasdr_set_gate(&dev, &cfg, bcb, NULL, dummy) == BIRRIASDR_ERROR_INVALID);
-    cfg.burst_chunks = 2;
-    CHECK(birriasdr_set_gate(&dev, &cfg, bcb, NULL, dummy) == BIRRIASDR_ERROR_INVALID);
-    cfg.burst_chunks = 10;
+    CHECK(birriasdr_set_gate(&dev, &cfg, bcb, NULL, dummy) == 0);
+    cfg.burst_chunks = 1;
     CHECK(birriasdr_set_gate(&dev, &cfg, bcb, NULL, dummy) == BIRRIASDR_ERROR_INVALID);
     cfg.burst_chunks = 28;
     cfg.cp_thresh_q8 = 256;

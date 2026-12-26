@@ -569,9 +569,8 @@ gate_init:
     /* GV_CP_DELAY = rate_packed ? 10660 : 10668 */
     lwi $r1, [$fp + 128]
     movi $r0, 10668
-    beqz $r1, .Lg_cp_dly
-    movi $r0, 10660
-.Lg_cp_dly:
+    slli $r2, $r1, 3
+    sub $r0, $r0, $r2
     swi $r0, [$gp + GV_CP_DELAY]
 
     /* thresh_q4 (+116): default 20, clamp 17..64, delta = thresh_q4 - 16 */
@@ -591,27 +590,26 @@ gate_init:
     jal clamp_cfg
     swi $r0, [$gp + GV_CFG_POST]
 
-    /* burst_chunks (+124): mode 3 => 4..28 (default 28, align 4); else 2..30 (even in mode 2) */
+    /* burst_chunks (+124): mode 3 packed => 4..28 (default 28, align 4); else 2..30 (even in mode 2 / 40M mode 3) */
     lwi $r0, [$fp + 124]
-    lwi $r1, [$fp + 112]
-    addi $r2, $r1, -3
-    beqz $r2, .Lg_b_m3
+    lwi $r8, [$fp + 112]
+    lwi $r9, [$fp + 128]
     movi $r1, 30
     movi $r2, 2
-    j .Lg_b_cmp
-.Lg_b_m3:
+    addi $r3, $r8, -3
+    bnez $r3, .Lg_b_cmp
+    beqz $r9, .Lg_b_cmp
     movi $r1, 28
     movi $r2, 4
 .Lg_b_cmp:
     addi $r3, $r1, 0
     jal clamp_cfg
-    lwi $r1, [$fp + 112]
-    addi $r1, $r1, -2
-    bnez $r1, 1f
+    addi $r8, $r8, -1
+    beqz $r8, .Lg_b_save
     bclr $r0, $r0, 0
-1:
-    addi $r1, $r1, -1
-    bnez $r1, .Lg_b_save
+    addi $r8, $r8, -2
+    bnez $r8, .Lg_b_save
+    beqz $r9, .Lg_b_save
     bitci $r0, $r0, 3
 .Lg_b_save:
     swi $r0, [$gp + GV_CFG_CHUNKS]
@@ -638,16 +636,12 @@ gate_init:
 
 gate_restart_icap:
     addi $r1, $r7, 0x200
-    movi $r2, 16
+    movi $r2, 21             /* clear 16 ENERGY_RING words + GV_WIN_ENERGY..GV_SCAN_CHUNK */
     movi $r0, 0
 .Lg_clr_er:
     swi.bi $r0, [$r1], 4
     addi $r2, $r2, -1
     bnez $r2, .Lg_clr_er
-    swi $r0, [$gp + GV_WIN_ENERGY]
-    swi $r0, [$gp + GV_RING_POS]
-    swi $r0, [$gp + GV_POST_LEFT]
-    swi $r0, [$gp + GV_SCAN_CHUNK]
     /* warmup = max(16, 32 - cfg_post) ensures all ring slots are fresh before freeze */
     lwi $r1, [$gp + GV_CFG_POST]
     movi $r2, 32
@@ -868,12 +862,10 @@ gate_send_heartbeat:
     lwi $r0, [$fp + 164]
     beqz $r0, .Lg_hb_f8
     jal gate_hdr_ptr
-    lwi $r0, [$fp + 168]
-    swi $r0, [$r2 + 4]
-    lwi $r0, [$fp + 172]
-    swi $r0, [$r2 + 8]
-    lwi $r0, [$fp + 176]
-    swi $r0, [$r2 + 12]
+    addi $r0, $fp, 168
+    lmw.bi $r8, [$r0], $r10, 0
+    addi $r0, $r2, 4
+    smw.bi $r8, [$r0], $r10, 0
     movi $r0, 0
     swi $r0, [$r2 + 16]
     swi $r0, [$r2 + 20]
@@ -882,12 +874,10 @@ gate_send_heartbeat:
     jal gate_hb_wait
 .Lg_hb_f8:
     jal gate_hdr_ptr
-    lwi $r0, [$fp + 136]
-    swi $r0, [$r2 + 4]
-    lwi $r0, [$fp + 140]
-    swi $r0, [$r2 + 8]
-    lwi $r0, [$fp + 144]
-    swi $r0, [$r2 + 12]
+    addi $r0, $fp, 136
+    lmw.bi $r8, [$r0], $r10, 0
+    addi $r0, $r2, 4
+    smw.bi $r8, [$r0], $r10, 0
     lwi $r0, [$fp + 148]
     zeh33 $r0, $r0
     lwi $r1, [$fp + 156]
@@ -1230,7 +1220,9 @@ gate_cp_check:
 .Lg_sh_ok:
     swi $r0, [$gp + GV_CS8_SHIFT]
     lwi $r10, [$gp + GV_CFG_CHUNKS]
-    srli $r10, $r10, 2
+    lwi $r1, [$fp + 128]
+    addi $r1, $r1, 1
+    srl $r10, $r10, $r1
     slli $r3, $r0, 2
     ori $r3, $r3, 2
 
@@ -1279,6 +1271,8 @@ gate_cp_check:
     lwi $r2, [$fp + 112]
     addi $r2, $r2, -3
     bnez $r2, 1f
+    lwi $r1, [$fp + 128]
+    beqz $r1, 1f
     srli $r0, $r0, 11
     slli $r1, $r9, 2
     j 2f
@@ -1290,7 +1284,7 @@ gate_cp_check:
     add $r0, $r0, $r8
     jal sram_chunk_ptr
     addi $r1, $r0, 0
-    beqz $r2, .Lg_m3_word
+    beqz $r2, .Lg_m3_chunk
 .Lg_m2_word:
     lwi $r2, [$r1]
     swi.bi $r2, [$r3], 4
@@ -1301,43 +1295,48 @@ gate_cp_check:
     bnez $r0, .Lg_m2_word
     j .Lg_pack_next_chk
 
+.Lg_m3_chunk:
+    addi $r0, $gp, GV_SAVED_R8
+    smw.bi $r8, [$r0], $r10, 0
+    addi $r8, $r3, 0
+    lwi $r9, [$gp + GV_CS8_SHIFT]
+    addi $r9, $r9, 18
+    lwi $r10, [$fp + 128]
+    slli $r10, $r10, 3
 .Lg_m3_word:
-    movi $lp, 0
-    swi $lp, [$gp + GV_SAVED_LP]     /* k = 0, 8, 16, 24 */
-.Lg_m3_comp:
-    lwi $r0, [$gp + GV_SAVED_LP]
-    srli $r2, $r0, 2
-    andi $r2, $r2, 4
-    add $r2, $r1, $r2
-    lwi $r2, [$r2]
-    andi $r0, $r0, 8
-    bnez $r0, 1f
-    slli $r2, $r2, 16
-1:
-    slli $r2, $r2, 2
-    srai $r2, $r2, 18
-    lwi $r0, [$gp + GV_CS8_SHIFT]
-    sra $r2, $r2, $r0
-    sltsi $r0, $r2, -128
-    beqz $r0, 2f
-    movi $r2, -128
-2:
-    sltsi $r0, $r2, 128
-    bnez $r0, 3f
-    movi $r2, 127
-3:
-    andi $r2, $r2, 0xff
-    lwi $r0, [$gp + GV_SAVED_LP]
-    sll $r2, $r2, $r0
-    or $lp, $lp, $r2
-    addi $r0, $r0, 8
-    swi $r0, [$gp + GV_SAVED_LP]
-    slti $r2, $r0, 32
-    bnez $r2, .Lg_m3_comp
-    swi.bi $lp, [$r3], 4
-    addi $r1, $r1, 16
+    lmw.bim $r2, [$r1], $r3, 0
+    add $r1, $r1, $r10
+    slli $r0, $r2, 18
+    jal .Lg_q8
+    slli $r0, $r2, 2
+    jal .Lg_q8
+    slli $r0, $r3, 18
+    jal .Lg_q8
+    slli $r0, $r3, 2
+    jal .Lg_q8
+    swi.bi $r15, [$r8], 4
     slli $r0, $r1, 19
     bnez $r0, .Lg_m3_word
+    addi $r3, $r8, 0
+    addi $r0, $gp, GV_SAVED_R8
+    lmw.bi $r8, [$r0], $r10, 0
+    j .Lg_pack_next_chk
+
+.Lg_q8:
+    sra $r0, $r0, $r9
+    addi $r0, $r0, 128
+    bgez $r0, 1f
+    movi $r0, 0
+1:
+    addi $r0, $r0, -256
+    bltz $r0, 2f
+    movi $r0, -1
+2:
+    addi $r0, $r0, 128
+    slli $r0, $r0, 24
+    srli $r15, $r15, 8
+    or $r15, $r15, $r0
+    jr $lp
 .Lg_pack_next_chk:
     addi $r0, $r7, 0x3000
     slt $r0, $r3, $r0

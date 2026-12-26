@@ -418,11 +418,10 @@ int birriasdr_set_gate(birriasdr_dev_t *dev,
     if ((config->mode != 1 && config->mode != 2 && config->mode != 3) || !burst_cb ||
         (config->thresh_q4 != 0 && (config->thresh_q4 < 17 || config->thresh_q4 > 64)) ||
         config->post_chunks > 24 ||
-        (config->mode != 3 && config->burst_chunks != 0 &&
+        (config->burst_chunks != 0 &&
          (config->burst_chunks < 2 || config->burst_chunks > 30)) ||
-        (config->mode == 2 && config->burst_chunks != 0 && (config->burst_chunks & 1u)) ||
-        (config->mode == 3 && config->burst_chunks != 0 &&
-         (config->burst_chunks < 4 || config->burst_chunks > 28 || (config->burst_chunks & 3u))) ||
+        ((config->mode == 2 || config->mode == 3) && config->burst_chunks != 0 &&
+         (config->burst_chunks & 1u)) ||
         config->scan_shift > 2 ||
         config->cp_thresh_q8 > 255 ||
         (config->cp_thresh_q8 != 0 && config->burst_chunks != 0 && config->burst_chunks < 26)) {

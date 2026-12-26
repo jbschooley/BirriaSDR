@@ -330,8 +330,12 @@ int mt_prepare(birriasdr_dev_t *dev, uint32_t packets)
     int result = 0;
     if (dev->usb_lost)
         return BIRRIASDR_ERROR_NO_DEVICE;
-    if (dev->gate_enabled && (dev->gate_config.mode == 2 || dev->gate_config.mode == 3) &&
-        !mt_rate_packed(dev->rate))
+    if (dev->gate_enabled && dev->gate_config.mode == 2 && !mt_rate_packed(dev->rate))
+        return BIRRIASDR_ERROR_INVALID;
+    if (dev->gate_enabled && dev->gate_config.mode == 3 && mt_rate_packed(dev->rate) &&
+        dev->gate_config.burst_chunks != 0 &&
+        (dev->gate_config.burst_chunks < 4 || dev->gate_config.burst_chunks > 28 ||
+         (dev->gate_config.burst_chunks & 3u)))
         return BIRRIASDR_ERROR_INVALID;
     for (unsigned attempt = 0; attempt < 2; ++attempt) {
         if (dev->needs_usb_reset) {
