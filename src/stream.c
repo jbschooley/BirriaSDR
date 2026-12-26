@@ -456,8 +456,9 @@ int bs_stream(birriasdr_dev_t *dev, birriasdr_read_async_cb_t callback,
     int result = BIRRIASDR_ERROR_NO_MEMORY;
     if (!dev || (dev->gate_enabled ? !dev->burst_callback : !callback))
         return BIRRIASDR_ERROR_INVALID;
-    if (dev->gate_enabled && (dev->gate_config.mode == 2 || dev->gate_config.mode == 3) &&
-        dev->rate > 20000000)
+    if (dev->gate_enabled &&
+        ((dev->gate_config.mode == 2 && dev->rate > 20000000) ||
+         (dev->gate_config.mode == 3 && dev->rate > 40000000)))
         return BIRRIASDR_ERROR_INVALID;
     if (!dev->gate_enabled && dev->usb_highspeed_only)
         return BIRRIASDR_ERROR_UNSUPPORTED;
