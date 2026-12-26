@@ -582,7 +582,7 @@ gate_init:
     addi $r0, $r0, -16
     swi $r0, [$gp + GV_CFG_DELTA]
 
-    /* post_chunks (+120): default 16 (adaptive: +4 -> 20 when W > limit + F/32), clamp 1..24 */
+    /* post_chunks (+120): default 16 (adaptive: +4/+8 when W > limit + F/16), clamp 1..24 */
     lwi $r0, [$fp + 120]
     movi $r1, 16
     movi $r2, 1
@@ -771,15 +771,19 @@ gate_scan_chunk:
     swi $r3, [$gp + GV_TRIG_W]
     swi $r0, [$gp + GV_TRIG_F]
     /* Adaptive post_chunks when host left +120 == 0: 16 (717 us pre) for weak/slow
-     * triggers (W <= limit + F/32), +4 -> 20 (512 us pre) for stronger triggers. */
-    srli $r2, $r0, 5
-    add $r2, $r1, $r2
+     * triggers (W <= limit + F/16), +4 -> 20 when CP gate (+164) is enabled, and
+     * +8 -> 24 (307 us pre, 1229 us post) when CP gate is off so ~900 B DSRC MAPs fit. */
+    srli $r2, $r0, 4
+    add45 $r2, $r1
     lwi $r1, [$gp + GV_CFG_POST]
     slt $r2, $r2, $r3
-    beqz $r2, 1f
+    beqz38 $r2, 1f
     lwi $r0, [$fp + 120]
-    bnez $r0, 1f
-    addi $r1, $r1, 4
+    bnez38 $r0, 1f
+    addi45 $r1, 4
+    lwi $r2, [$fp + 164]
+    bnez38 $r2, 1f
+    addi45 $r1, 4
 1:
     swi $r1, [$gp + GV_POST_LEFT]
     jal rd_us
